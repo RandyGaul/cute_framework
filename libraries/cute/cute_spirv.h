@@ -3,7 +3,7 @@
 		Licensing information can be found at the end of the file.
 	------------------------------------------------------------------------------
 
-	cute_spirv.h - v1.12
+	cute_spirv.h - v1.13
 
 	To create implementation (the function definitions)
 		#define CUTE_SPIRV_IMPLEMENTATION
@@ -143,6 +143,15 @@
 		                  the narrow value instead of GLSL's texel padded with (0, 0, 1),
 		                  so `vec4 v = imageLoad(img, p)` splatted red or failed to
 		                  compile; imageStore now writes just the image's components.
+		1.13 (12/06/2026) Integer bit functions (bitCount, findLSB, findMSB,
+		                  bitfieldExtract, bitfieldInsert, bitfieldReverse; ES 3.00
+		                  rejects them), bool <-> number constructor conversions,
+		                  function prototypes (a call cycle through one is an error),
+		                  integer constant expressions in layout qualifiers (constant
+		                  folding now rejects division by zero and folds uint operands
+		                  as unsigned), and uimage2D for the unsigned integer formats
+		                  (iimage2D errors: there are no signed ones). HLSL buffer
+		                  _len() helpers no longer clash with a buffer named c or s.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -545,6 +554,11 @@ enum
 	CSpvOpBitwiseXor           = 198,
 	CSpvOpBitwiseAnd           = 199,
 	CSpvOpNot                  = 200,
+	CSpvOpBitFieldInsert       = 201,
+	CSpvOpBitFieldSExtract     = 202,
+	CSpvOpBitFieldUExtract     = 203,
+	CSpvOpBitReverse           = 204,
+	CSpvOpBitCount             = 205,
 	CSpvOpDPdx                 = 207,
 	CSpvOpDPdy                 = 208,
 	CSpvOpFwidth               = 209,
@@ -618,6 +632,9 @@ enum
 	GLSLstd450Normalize     = 69,
 	GLSLstd450Reflect       = 71,
 	GLSLstd450Refract       = 72,
+	GLSLstd450FindILsb      = 73,
+	GLSLstd450FindSMsb      = 74,
+	GLSLstd450FindUMsb      = 75,
 };
 
 // Storage classes.
@@ -921,6 +938,7 @@ typedef enum cspv_decl_kind
 	CSPV_D_OPAQUE,  // sampler2D/usampler2D/image2D/image3D uniform.
 	CSPV_D_SHARED,  // compute shared variable.
 	CSPV_D_FUNC,    // function definition (body AST is arena-retained).
+	CSPV_D_PROTO,   // function prototype (no body; its definition is a later CSPV_D_FUNC).
 } cspv_decl_kind;
 
 typedef struct cspv_decl
@@ -946,7 +964,7 @@ typedef struct cspv_decl
 	int num_members;
 	cspv_type** member_types;  // Arena arrays.
 	const char** member_names;
-	// CSPV_D_FUNC:
+	// CSPV_D_FUNC / CSPV_D_PROTO:
 	int num_params;
 	cspv_param* params;        // Arena array.
 	cspv_stmt* body;
@@ -979,6 +997,9 @@ typedef struct cspv_symbol
 	CK_DYNA cspv_type** params;
 	CK_DYNA int* param_quals; // 0 = in, 1 = out, 2 = inout.
 	struct cspv_symbol* next_overload;
+	bool prototype;           // Declared and not (yet) defined.
+	int line;                 // The definition, or the declaration of a prototype.
+	int visit;                // Recursion check: 1 on the call path, 2 done.
 } cspv_symbol;
 
 typedef struct cspv_scope
@@ -1063,11 +1084,14 @@ typedef struct cspv_ctx
 	CK_MAP(uint32_t) sampler_image_tids;
 	bool needs_image_query;        // Emit OpCapability ImageQuery (textureSize).
 	bool needs_extended_formats;   // Emit OpCapability StorageImageExtendedFormats.
+	bool uses_bitfield_ops;        // bitfieldExtract/bitfieldInsert: HLSL output needs their helpers.
 
 	// Codegen state.
 	CK_DYNA cspv_scope* scopes;
 	CK_MAP(cspv_symbol*) functions; // interned name -> overload chain head
 	cspv_symbol* cur_func;
+	uint32_t cur_func_id;
+	CK_DYNA uint32_t* calls; // Caller and callee function ids, in pairs, of every user function call.
 	bool func_has_return; // Current function contains at least one return statement.
 	bool block_terminated;
 	uint32_t break_target;
@@ -3172,11 +3196,17 @@ static cspv_layout cspv_parse_layout(cspv_ctx* ctx)
 		const char* key = cspv_expect_any_ident(ctx);
 		int value = -1;
 		if (cspv_accept_punct(ctx, '=')) {
-			if (ctx->tok.kind != CSPV_TOK_INT_LIT && ctx->tok.kind != CSPV_TOK_UINT_LIT) {
-				cspv_errorf(ctx, ctx->tok.line, "expected integer for layout qualifier '%s'", key);
+			// An integer constant expression, as an array size is.
+			int line = ctx->tok.line;
+			cspv_expr* v = cspv_parse_assign(ctx);
+			cspv_type* t = NULL;
+			uint32_t bits = 0;
+			cspv_const_fold_scalar(ctx, v, &t, &bits);
+			if (t->kind != CSPV_T_INT && t->kind != CSPV_T_UINT) {
+				cspv_errorf(ctx, line, "expected an integer constant expression for layout qualifier '%s'", key);
 			}
-			value = (int)ctx->tok.int_val;
-			cspv_advance(ctx);
+			if ((int32_t)bits < 0) cspv_errorf(ctx, line, "layout qualifier '%s' cannot be negative", key);
+			value = (int)bits;
 		}
 		if (key == g_cspv_kw.kw_location) layout.location = value;
 		else if (key == g_cspv_kw.kw_set) layout.set = value;
@@ -3260,7 +3290,7 @@ static const char* cspv_type_name(cspv_type* t)
 		}
 	case CSPV_T_ARRAY: return "array";
 	case CSPV_T_STRUCT: return t->name;
-	case CSPV_T_IMAGE2D: return t->rows == CSPV_IDIM_3D ? "image3D" : "image2D";
+	case CSPV_T_IMAGE2D: return t->rows == CSPV_IDIM_3D ? "image3D" : !t->elem ? "image2D" : t->elem->kind == CSPV_T_UINT ? "uimage2D" : "iimage2D";
 	case CSPV_T_MAT:
 		switch (t->cols) { case 2: return "mat2"; case 3: return "mat3"; default: return "mat4"; }
 	case CSPV_T_VEC:
@@ -3288,6 +3318,8 @@ static int cspv_promo_rank(cspv_type_kind k)
 //--------------------------------------------------------------------------------------------------
 // Conversions and splats.
 
+static uint32_t cspv_splat(cspv_ctx* ctx, uint32_t scalar_id, cspv_type* scalar_type, int n, cspv_type** out_type);
+
 // Convert an rvalue between scalar-element types of equal component count.
 // Returns the (possibly new) rvalue id. Errors if no implicit conversion exists.
 static uint32_t cspv_convert(cspv_ctx* ctx, uint32_t id, cspv_type* from, cspv_type* to, int line)
@@ -3301,6 +3333,29 @@ static uint32_t cspv_convert(cspv_ctx* ctx, uint32_t id, cspv_type* from, cspv_t
 		cspv_errorf(ctx, line, "cannot convert '%s' to '%s'", cspv_type_name(from), cspv_type_name(to));
 	}
 	if (fk == tk) return id;
+	if (fk == CSPV_T_BOOL || tk == CSPV_T_BOOL) {
+		// Constructors only (no implicit conversion involves bool): true is 1 and false 0,
+		// and a number is true unless it is 0, a NaN being true.
+		cspv_type* num = fk == CSPV_T_BOOL ? cspv_elem_type(to) : cspv_elem_type(from);
+		if (num->kind != CSPV_T_INT && num->kind != CSPV_T_UINT && num->kind != CSPV_T_FLOAT) {
+			cspv_errorf(ctx, line, "cannot convert '%s' to '%s'", cspv_type_name(from), cspv_type_name(to));
+		}
+		uint32_t zero = cspv_const_scalar(ctx, num, 0);
+		if (n_to > 1) zero = cspv_splat(ctx, zero, num, n_to, NULL);
+		uint32_t result = cspv_new_id(ctx);
+		if (fk == CSPV_T_BOOL) {
+			float f = 1.0f;
+			uint32_t one_bits = 1;
+			if (num->kind == CSPV_T_FLOAT) memcpy(&one_bits, &f, 4);
+			uint32_t one = cspv_const_scalar(ctx, num, one_bits);
+			if (n_to > 1) one = cspv_splat(ctx, one, num, n_to, NULL);
+			cspv_emit5(&ctx->body, CSpvOpSelect, cspv_type_id(ctx, to), result, id, one, zero);
+		} else {
+			int cmp = num->kind == CSPV_T_FLOAT ? CSpvOpFUnordNotEqual : CSpvOpINotEqual;
+			cspv_emit4(&ctx->body, cmp, cspv_type_id(ctx, to), result, id, zero);
+		}
+		return result;
+	}
 	int op = 0;
 	if (fk == CSPV_T_INT && tk == CSPV_T_FLOAT) op = CSpvOpConvertSToF;
 	else if (fk == CSPV_T_UINT && tk == CSPV_T_FLOAT) op = CSpvOpConvertUToF;
@@ -3978,7 +4033,18 @@ typedef enum cspv_intrin_kind
 	CSPV_INTRIN_BARRIER,      // barrier/memoryBarrier* family; op selects the flavor.
 	CSPV_INTRIN_ATOMIC,       // atomic*; op = opcode (or op_s/op_u for min/max), shape 1 = compSwap.
 	CSPV_INTRIN_IMAGE,        // imageLoad/imageStore/imageSize; op: 0 load, 1 store, 2 size.
+	CSPV_INTRIN_BITS,         // Integer bit ops; op is a CSPV_BITS_* value.
 } cspv_intrin_kind;
+
+typedef enum cspv_bits_op
+{
+	CSPV_BITS_COUNT,   // bitCount -> genIType
+	CSPV_BITS_LSB,     // findLSB -> genIType
+	CSPV_BITS_MSB,     // findMSB -> genIType
+	CSPV_BITS_EXTRACT, // bitfieldExtract(value, int offset, int bits)
+	CSPV_BITS_INSERT,  // bitfieldInsert(base, insert, int offset, int bits)
+	CSPV_BITS_REVERSE, // bitfieldReverse
+} cspv_bits_op;
 
 typedef enum cspv_pack_shape
 {
@@ -4109,6 +4175,12 @@ static void cspv_init_intrins(void)
 	cspv_add_intrin("imageLoad", CSPV_INTRIN_IMAGE, 0, 2);
 	cspv_add_intrin("imageStore", CSPV_INTRIN_IMAGE, 1, 3);
 	cspv_add_intrin("imageSize", CSPV_INTRIN_IMAGE, 2, 1);
+	cspv_add_intrin("bitCount", CSPV_INTRIN_BITS, CSPV_BITS_COUNT, 1);
+	cspv_add_intrin("findLSB", CSPV_INTRIN_BITS, CSPV_BITS_LSB, 1);
+	cspv_add_intrin("findMSB", CSPV_INTRIN_BITS, CSPV_BITS_MSB, 1);
+	cspv_add_intrin("bitfieldExtract", CSPV_INTRIN_BITS, CSPV_BITS_EXTRACT, 3);
+	cspv_add_intrin("bitfieldInsert", CSPV_INTRIN_BITS, CSPV_BITS_INSERT, 4);
+	cspv_add_intrin("bitfieldReverse", CSPV_INTRIN_BITS, CSPV_BITS_REVERSE, 1);
 }
 
 static uint32_t cspv_const_expr(cspv_ctx* ctx, cspv_expr* e, cspv_type* want);
@@ -4369,6 +4441,54 @@ static cspv_value cspv_gen_intrin(cspv_ctx* ctx, cspv_expr* e, cspv_intrin* in)
 		return cspv_rvalue(ctx->t_void, 0);
 	}
 
+	if (in->kind == CSPV_INTRIN_BITS) {
+		cspv_type* vt = NULL;
+		uint32_t v = cspv_gen_rvalue(ctx, e->u.call.args[0], &vt);
+		cspv_type_kind vk = cspv_elem_type(vt)->kind;
+		if (vt->kind == CSPV_T_MAT || (vk != CSPV_T_INT && vk != CSPV_T_UINT)) {
+			cspv_errorf(ctx, e->line, "'%s' requires an int or uint argument", e->u.call.name);
+		}
+		uint32_t vtid = cspv_type_id(ctx, vt);
+		uint32_t result = 0;
+		if (in->op == CSPV_BITS_COUNT) {
+			result = cspv_new_id(ctx);
+			cspv_emit3(&ctx->body, CSpvOpBitCount, vtid, result, v);
+		} else if (in->op == CSPV_BITS_LSB) {
+			result = cspv_ext_inst(ctx, vt, GLSLstd450FindILsb, &v, 1);
+		} else if (in->op == CSPV_BITS_MSB) {
+			result = cspv_ext_inst(ctx, vt, vk == CSPV_T_INT ? GLSLstd450FindSMsb : GLSLstd450FindUMsb, &v, 1);
+		} else if (in->op == CSPV_BITS_REVERSE) {
+			result = cspv_new_id(ctx);
+			cspv_emit3(&ctx->body, CSpvOpBitReverse, vtid, result, v);
+			return cspv_rvalue(vt, result);
+		} else {
+			ctx->uses_bitfield_ops = true;
+			uint32_t insert = 0;
+			if (in->op == CSPV_BITS_INSERT) insert = cspv_gen_rvalue_as(ctx, e->u.call.args[1], vt);
+			int first = in->op == CSPV_BITS_INSERT ? 2 : 1;
+			uint32_t offset = cspv_gen_rvalue_as(ctx, e->u.call.args[first], ctx->t_int);
+			uint32_t count = cspv_gen_rvalue_as(ctx, e->u.call.args[first + 1], ctx->t_int);
+			result = cspv_new_id(ctx);
+			if (in->op == CSPV_BITS_INSERT) {
+				uint32_t w[6] = { vtid, result, v, insert, offset, count };
+				cspv_emit(&ctx->body, CSpvOpBitFieldInsert, w, 6);
+			} else {
+				cspv_emit5(&ctx->body, vk == CSPV_T_INT ? CSpvOpBitFieldSExtract : CSpvOpBitFieldUExtract, vtid, result, v, offset, count);
+			}
+			return cspv_rvalue(vt, result);
+		}
+		// The counts and bit positions are int whatever the operand's signedness; computed
+		// in the operand's own type, a uint result reinterprets (findLSB/findMSB's "none" is
+		// all ones, -1).
+		cspv_type* it = cspv_vec_type(ctx, ctx->t_int, cspv_num_components(vt));
+		if (vk == CSPV_T_UINT) {
+			uint32_t cast = cspv_new_id(ctx);
+			cspv_emit3(&ctx->body, CSpvOpBitcast, cspv_type_id(ctx, it), cast, result);
+			result = cast;
+		}
+		return cspv_rvalue(it, result);
+	}
+
 	if (in->kind == CSPV_INTRIN_MATRIX) {
 		cspv_type* mt = NULL;
 		uint32_t m = cspv_gen_rvalue(ctx, e->u.call.args[0], &mt);
@@ -4587,6 +4707,8 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 			afree(vals);
 			cspv_errorf(ctx, e->line, "no matching overload for '%s'", name);
 		}
+		apush(ctx->calls, ctx->cur_func_id);
+		apush(ctx->calls, chosen->id);
 
 		// out/inout arguments use glslang's copy-in/copy-out protocol: a Function
 		// temp pointer is passed, then copied back into the argument lvalue.
@@ -5244,8 +5366,120 @@ static uint32_t cspv_fn_type_id(cspv_ctx* ctx, cspv_type* ret, CK_DYNA cspv_para
 	return id;
 }
 
+// The overload in `head`'s chain with exactly these parameter types, if any.
+static cspv_symbol* cspv_find_overload(cspv_symbol* head, CK_DYNA cspv_param* params)
+{
+	for (cspv_symbol* o = head; o; o = o->next_overload) {
+		if ((int)asize(o->params) != (int)asize(params)) continue;
+		bool same = true;
+		for (int i = 0; i < (int)asize(params); i++) {
+			if (o->params[i] != params[i].type) { same = false; break; }
+		}
+		if (same) return o;
+	}
+	return NULL;
+}
+
+// A function declared again, by a prototype or its definition, must keep its return type and
+// parameter qualifiers.
+static void cspv_check_redeclaration(cspv_ctx* ctx, cspv_symbol* o, cspv_type* ret, CK_DYNA cspv_param* params, int line)
+{
+	if (o->type != ret) {
+		cspv_errorf(ctx, line, "'%s' is declared returning '%s' and '%s'", o->name, cspv_type_name(o->type), cspv_type_name(ret));
+	}
+	for (int i = 0; i < (int)asize(params); i++) {
+		if (o->param_quals[i] != params[i].qual) {
+			cspv_errorf(ctx, line, "'%s' is declared with different in/out/inout qualifiers for parameter %d", o->name, i + 1);
+		}
+	}
+}
+
+// A function prototype: the function's id is allocated here, for the calls that precede its
+// definition, and the definition takes it over. Declaring a function again, or after its
+// definition, changes nothing.
+static void cspv_declare_function(cspv_ctx* ctx, cspv_type* ret, const char* name, CK_DYNA cspv_param* params, int line)
+{
+	cspv_symbol* head = map_get(ctx->functions, (uint64_t)(uintptr_t)name);
+	cspv_symbol* o = cspv_find_overload(head, params);
+	if (o) {
+		cspv_check_redeclaration(ctx, o, ret, params, line);
+		return;
+	}
+	cspv_symbol* sym = (cspv_symbol*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_symbol));
+	memset(sym, 0, sizeof(*sym));
+	sym->kind = CSPV_SYM_FUNC;
+	sym->name = name;
+	sym->type = ret;
+	sym->id = cspv_new_id(ctx);
+	sym->prototype = true;
+	sym->line = line;
+	for (int i = 0; i < (int)asize(params); i++) {
+		apush(sym->params, params[i].type);
+		apush(sym->param_quals, params[i].qual);
+	}
+	sym->next_overload = head;
+	map_set(ctx->functions, (uint64_t)(uintptr_t)name, sym);
+
+	int n = (int)asize(params);
+	cspv_decl* d = cspv_record_decl(ctx, CSPV_D_PROTO, line);
+	d->type = ret;
+	d->name = name;
+	d->num_params = n;
+	if (n) {
+		d->params = (cspv_param*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_param) * n);
+		memcpy(d->params, params, sizeof(cspv_param) * n);
+	}
+}
+
+// The function (if any) whose OpFunction is `id`.
+static cspv_symbol* cspv_function_by_id(cspv_ctx* ctx, uint32_t id)
+{
+	for (int i = 0; i < (int)map_size(ctx->functions); i++) {
+		for (cspv_symbol* o = map_val(ctx->functions, i); o; o = o->next_overload) {
+			if (o->id == id) return o;
+		}
+	}
+	return NULL;
+}
+
+// Rejects a call path from `f` back to itself, which prototypes make possible: no target
+// runs recursion.
+static void cspv_check_recursion(cspv_ctx* ctx, cspv_symbol* f)
+{
+	if (f->visit == 2) return;
+	if (f->visit == 1) {
+		cspv_errorf(ctx, f->line, "'%s' calls itself, directly or through other functions; recursion is not supported", f->name);
+	}
+	f->visit = 1;
+	for (int i = 0; i + 1 < (int)asize(ctx->calls); i += 2) {
+		if (ctx->calls[i] != f->id) continue;
+		cspv_symbol* callee = cspv_function_by_id(ctx, ctx->calls[i + 1]);
+		if (callee) cspv_check_recursion(ctx, callee);
+	}
+	f->visit = 2;
+}
+
+// After the whole shader: every declared function was defined, and none recurses.
+static void cspv_check_functions(cspv_ctx* ctx)
+{
+	for (int i = 0; i < (int)map_size(ctx->functions); i++) {
+		for (cspv_symbol* o = map_val(ctx->functions, i); o; o = o->next_overload) {
+			if (o->prototype) cspv_errorf(ctx, o->line, "function '%s' is declared but never defined", o->name);
+		}
+	}
+	for (int i = 0; i < (int)map_size(ctx->functions); i++) {
+		for (cspv_symbol* o = map_val(ctx->functions, i); o; o = o->next_overload) cspv_check_recursion(ctx, o);
+	}
+}
+
 static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, CK_DYNA cspv_param* params, cspv_stmt* body, int line)
 {
+	// A definition after a prototype of the same signature takes over its id and symbol.
+	cspv_symbol* head = map_get(ctx->functions, (uint64_t)(uintptr_t)name);
+	cspv_symbol* proto = cspv_find_overload(head, params);
+	if (proto && !proto->prototype) cspv_errorf(ctx, line, "redefinition of '%s'", name);
+	if (proto) cspv_check_redeclaration(ctx, proto, ret, params, line);
+
 	// Collect param types and qualifiers.
 	CK_DYNA cspv_type** param_types = NULL;
 	CK_DYNA int* param_quals = NULL;
@@ -5254,18 +5488,9 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 		apush(param_quals, params[i].qual);
 	}
 
-	// Reject redefinition with an identical signature.
-	cspv_symbol* head = map_get(ctx->functions, (uint64_t)(uintptr_t)name);
-	for (cspv_symbol* o = head; o; o = o->next_overload) {
-		if ((int)asize(o->params) != (int)asize(param_types)) continue;
-		bool same = true;
-		for (int i = 0; i < (int)asize(param_types); i++) {
-			if (o->params[i] != param_types[i]) { same = false; break; }
-		}
-		if (same) cspv_errorf(ctx, line, "redefinition of '%s'", name);
-	}
-
-	uint32_t fid = cspv_new_id(ctx);
+	uint32_t fid = proto ? proto->id : cspv_new_id(ctx);
+	uint32_t saved_func_id = ctx->cur_func_id;
+	ctx->cur_func_id = fid;
 	uint32_t fn_tid = cspv_fn_type_id(ctx, ret, params);
 	uint32_t ret_tid = cspv_type_id(ctx, ret);
 	cspv_name_id(ctx, fid, name);
@@ -5340,19 +5565,29 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	ctx->body = saved_body;
 	ctx->local_vars = saved_locals;
 	ctx->cur_func = saved_func;
+	ctx->cur_func_id = saved_func_id;
 	ctx->func_has_return = saved_has_return;
 
-	// Register (after body gen, so recursion is naturally rejected as undeclared).
-	cspv_symbol* sym = (cspv_symbol*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_symbol));
-	memset(sym, 0, sizeof(*sym));
-	sym->kind = CSPV_SYM_FUNC;
-	sym->name = name;
-	sym->type = ret;
-	sym->id = fid;
-	sym->params = param_types;
-	sym->param_quals = param_quals;
-	sym->next_overload = head;
-	map_set(ctx->functions, (uint64_t)(uintptr_t)name, sym);
+	// Register after body gen, so that without a prototype recursion is rejected as
+	// undeclared (cspv_check_functions catches it through one).
+	if (proto) {
+		proto->prototype = false;
+		proto->line = line;
+		afree(param_types);
+		afree(param_quals);
+	} else {
+		cspv_symbol* sym = (cspv_symbol*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_symbol));
+		memset(sym, 0, sizeof(*sym));
+		sym->kind = CSPV_SYM_FUNC;
+		sym->name = name;
+		sym->type = ret;
+		sym->id = fid;
+		sym->params = param_types;
+		sym->param_quals = param_quals;
+		sym->next_overload = head;
+		sym->line = line;
+		map_set(ctx->functions, (uint64_t)(uintptr_t)name, sym);
+	}
 
 	if (name == g_cspv_kw.kw_main) {
 		if (ret != ctx->t_void || asize(params) != 0) cspv_errorf(ctx, line, "main must be 'void main()'");
@@ -5798,6 +6033,13 @@ static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_typ
 	if (type->kind == CSPV_T_IMAGE2D) {
 		if (layout->format < 0) cspv_errorf(ctx, line, "image '%s' requires a format layout qualifier (e.g. rgba8)", name);
 		int f = layout->format;
+		bool uint_format = f == 32 || f == 33;
+		if (type->elem && type->elem->kind == CSPV_T_UINT && !uint_format) {
+			cspv_errorf(ctx, line, "uimage2D '%s' needs an unsigned integer format (r32ui or rgba8ui)", name);
+		}
+		if (type->elem && type->elem->kind == CSPV_T_INT) {
+			cspv_errorf(ctx, line, "iimage2D '%s' needs a signed integer format, which this dialect does not have; use uimage2D with r32ui or rgba8ui", name);
+		}
 		if (f == 6 || f == 7 || f == 9 || f == 13 || f == 15) ctx->needs_extended_formats = true;
 		// Resolve the formatless placeholder to the canonical per-dim, per-format type.
 		uint64_t key = (uint64_t)type->rows << 32 | (uint32_t)f;
@@ -5808,7 +6050,7 @@ static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_typ
 		}
 		type = found;
 	} else if (type->kind != CSPV_T_SAMPLER2D) {
-		cspv_errorf(ctx, line, "uniforms outside blocks must be opaque types (sampler2D, image2D, image3D); put '%s' in a uniform block", name);
+		cspv_errorf(ctx, line, "uniforms outside blocks must be opaque types (sampler2D, image2D, image3D, uimage2D); put '%s' in a uniform block", name);
 	}
 	if (layout->set < 0 || layout->binding < 0) {
 		cspv_errorf(ctx, line, "'%s' requires layout(set = N, binding = M)", name);
@@ -5866,11 +6108,14 @@ static void cspv_const_fold_scalar(cspv_ctx* ctx, cspv_expr* e, cspv_type** out_
 		*out_bits = e->u.bval ? 1 : 0;
 		return;
 	case CSPV_E_UNARY: {
-		if (e->u.un.op != '-') break;
+		if (e->u.un.op != '-' && e->u.un.op != '~') break;
 		cspv_type* t = NULL;
 		uint32_t bits = 0;
 		cspv_const_fold_scalar(ctx, e->u.un.e, &t, &bits);
-		if (t == ctx->t_float) {
+		if (e->u.un.op == '~') {
+			if (t != ctx->t_int && t != ctx->t_uint) cspv_errorf(ctx, e->line, "'~' requires integer operands");
+			bits = ~bits;
+		} else if (t == ctx->t_float) {
 			float f;
 			memcpy(&f, &bits, 4);
 			f = -f;
@@ -5912,23 +6157,29 @@ static void cspv_const_fold_scalar(cspv_ctx* ctx, cspv_expr* e, cspv_type** out_
 			*out_type = ctx->t_float;
 			memcpy(out_bits, &r, 4);
 		} else {
+			if (lt == ctx->t_bool || rt == ctx->t_bool) cspv_errorf(ctx, e->line, "invalid operands in a constant expression");
+			if ((op == '/' || op == '%') && rb == 0) cspv_errorf(ctx, e->line, "division by zero in a constant expression");
+			// A shift has its left operand's type; the other operators are uint if either
+			// operand is. Arithmetic wraps, as on the GPU.
+			bool shift = op == CSPV_P_SHL || op == CSPV_P_SHR;
+			bool u = shift ? lt == ctx->t_uint : lt == ctx->t_uint || rt == ctx->t_uint;
 			int32_t a = (int32_t)lb;
 			int32_t b = (int32_t)rb;
-			int32_t r = 0;
+			uint32_t r = 0;
 			switch (op) {
-			case '+': r = a + b; break;
-			case '-': r = a - b; break;
-			case '*': r = a * b; break;
-			case '/': r = b != 0 ? a / b : 0; break;
-			case '%': r = b != 0 ? a % b : 0; break;
-			case '&': r = a & b; break;
-			case '|': r = a | b; break;
-			case '^': r = a ^ b; break;
-			case CSPV_P_SHL: r = a << b; break;
-			case CSPV_P_SHR: r = a >> b; break;
+			case '+': r = lb + rb; break;
+			case '-': r = lb - rb; break;
+			case '*': r = lb * rb; break;
+			case '/': r = u ? lb / rb : b == -1 ? 0u - lb : (uint32_t)(a / b); break;
+			case '%': r = u ? lb % rb : b == -1 ? 0u : (uint32_t)(a % b); break;
+			case '&': r = lb & rb; break;
+			case '|': r = lb | rb; break;
+			case '^': r = lb ^ rb; break;
+			case CSPV_P_SHL: r = lb << (rb & 31); break;
+			case CSPV_P_SHR: r = u ? lb >> (rb & 31) : (uint32_t)(a >> (rb & 31)); break;
 			}
-			*out_type = lt == ctx->t_uint || rt == ctx->t_uint ? ctx->t_uint : ctx->t_int;
-			*out_bits = (uint32_t)r;
+			*out_type = u ? ctx->t_uint : ctx->t_int;
+			*out_bits = r;
 		}
 		return;
 	}
@@ -6248,13 +6499,26 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 					else if (cspv_accept_ident(ctx, g_cspv_kw.kw_inout)) p.qual = 2;
 					p.type = cspv_parse_type(ctx);
 					p.type = cspv_parse_array_suffix(ctx, p.type); // `vec2[8] v` form.
-					p.name = cspv_expect_any_ident(ctx);
+					p.name = ctx->tok.kind == CSPV_TOK_IDENT ? cspv_expect_any_ident(ctx) : NULL;
 					p.type = cspv_parse_array_suffix(ctx, p.type); // `vec2 v[8]` form.
 					apush(params, p);
 				} while (cspv_accept_punct(ctx, ','));
 			}
 		}
 		cspv_expect_punct(ctx, ')');
+		if (cspv_accept_punct(ctx, ';')) {
+			cspv_declare_function(ctx, ret, name, params, line);
+			afree(params);
+			continue;
+		}
+		// An unnamed parameter of a definition (it goes unused) still needs a name in every
+		// output language.
+		for (int i = 0; i < (int)asize(params); i++) {
+			if (params[i].name) continue;
+			char unnamed[32];
+			snprintf(unnamed, sizeof(unnamed), "cf_param%d", i);
+			params[i].name = sintern(unnamed);
+		}
 		cspv_stmt* body = cspv_parse_block(ctx);
 		cspv_gen_function(ctx, ret, name, params, body, line);
 		afree(params);
@@ -7514,9 +7778,28 @@ static void cspv_tp_func(cspv_tp* g, cspv_decl* d)
 		cspv_tp_var(g, d->params[i].type, d->params[i].name);
 		apush(g->shadows, d->params[i].name);
 	}
-	sappend(g->ctx->tp_out, ")\n");
-	cspv_tp_block(g, d->body);
+	sappend(g->ctx->tp_out, d->body ? ")\n" : ");\n");
+	if (d->body) cspv_tp_block(g, d->body);
 	cspv_tp_pop_shadows(g);
+}
+
+// A prototype's definition (cspv_check_functions saw to it that there is one), without its
+// body: what a forward declaration prints, parameter names included.
+static cspv_decl cspv_tp_forward(cspv_ctx* ctx, cspv_decl* proto)
+{
+	for (int i = 0; i < (int)asize(ctx->decls); i++) {
+		cspv_decl* d = ctx->decls + i;
+		if (d->kind != CSPV_D_FUNC || d->name != proto->name || d->num_params != proto->num_params) continue;
+		bool same = true;
+		for (int p = 0; p < d->num_params; p++) {
+			if (d->params[p].type != proto->params[p].type) same = false;
+		}
+		if (!same) continue;
+		cspv_decl fwd = *d;
+		fwd.body = NULL;
+		return fwd;
+	}
+	return *proto;
 }
 
 // The slot a buffer block's emulation texture binds to: its rank by binding number
@@ -7561,6 +7844,18 @@ static bool cspv_es_is_ssbo_index(cspv_ctx* ctx, cspv_expr* e)
 		&& cspv_es_ssbo_member_decl(ctx, e->u.index.base->u.name) != 0;
 }
 
+// Rejects a call of an intrinsic GLSL ES 3.00 lacks: the integer bit ops, which came with
+// ES 3.10. A user function of the same name is fine.
+static void cspv_es_check_intrinsic(cspv_ctx* ctx, cspv_expr* e)
+{
+	const char* n = e->u.call.name;
+	if (e->u.call.array_size != -1 || map_get(ctx->functions, (uint64_t)(uintptr_t)n)) return;
+	cspv_intrin* in = map_get_ptr(g_cspv_intrins, (uint64_t)(uintptr_t)n);
+	if (in && in->kind == CSPV_INTRIN_BITS) {
+		cspv_errorf(ctx, e->line, "'%s' is not available in GLSL ES 3.00 output", n);
+	}
+}
+
 // Emulated fetches only exist under an index: a bare reference (function argument,
 // .length()) has no texture-side spelling, so reject it with a real message instead
 // of letting the GL driver report an undeclared identifier. Writes get their own
@@ -7591,6 +7886,7 @@ static void cspv_es_validate_expr(cspv_ctx* ctx, cspv_expr* e, bool index_base)
 		cspv_es_validate_expr(ctx, e->u.cond.b, false);
 		break;
 	case CSPV_E_CALL:
+		cspv_es_check_intrinsic(ctx, e);
 		for (int i = 0; i < (int)asize(e->u.call.args); i++) cspv_es_validate_expr(ctx, e->u.call.args[i], false);
 		break;
 	case CSPV_E_LENGTH:
@@ -7728,6 +8024,7 @@ static void cspv_es_cs_expr(cspv_es_cs_walk* w, cspv_expr* e)
 		break;
 	case CSPV_E_CALL: {
 		const char* n = e->u.call.name;
+		cspv_es_check_intrinsic(ctx, e);
 		if (e->u.call.array_size == -1) {
 			if (!strcmp(n, "barrier") || !strncmp(n, "memoryBarrier", 13) || !strcmp(n, "groupMemoryBarrier")) {
 				cspv_errorf(ctx, e->line, "compute shaders using '%s' cannot run on GLES3 (line %d)", n, e->line);
@@ -8171,6 +8468,13 @@ static void cspv_emit_glsl300(cspv_ctx* ctx)
 			cspv_tp_func(g, d);
 			break;
 
+		case CSPV_D_PROTO: {
+			cspv_decl fwd = cspv_tp_forward(ctx, d);
+			spush(ctx->tp_out, '\n');
+			cspv_tp_func(g, &fwd);
+			break;
+		}
+
 		case CSPV_D_SHARED:
 			break; // Unreachable: compute was rejected above.
 		}
@@ -8569,6 +8873,37 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 		return;
 	}
 
+	// Integer bit ops. countbits/firstbitlow/firstbithigh/reversebits return uint where
+	// GLSL's counts and bit positions are int (no bit found is all ones, -1) and
+	// bitfieldReverse keeps its operand's type. firstbithigh on an int finds the highest bit
+	// that differs from the sign bit, as findMSB does. The bitfield ops call helpers.
+	{
+		const char* bit = NULL;
+		if (!strcmp(name, "bitCount")) bit = "countbits";
+		else if (!strcmp(name, "findLSB")) bit = "firstbitlow";
+		else if (!strcmp(name, "findMSB")) bit = "firstbithigh";
+		else if (!strcmp(name, "bitfieldReverse")) bit = "reversebits";
+		if (bit && argc == 1) {
+			cspv_type* at = cspv_tp_rtype(g, args[0]);
+			int n = at ? cspv_num_components(at) : 1;
+			bool to_int = strcmp(name, "bitfieldReverse") || (at && cspv_elem_type(at)->kind == CSPV_T_INT);
+			if (to_int) sfmt_append(*out, "((%s)", cspv_hlsl_type_name(cspv_vec_type(g->ctx, g->ctx->t_int, n)));
+			sfmt_append(*out, "%s(", bit);
+			cspv_tp_expr(g, args[0], 0);
+			sappend(*out, to_int ? "))" : ")");
+			return;
+		}
+		if (!strcmp(name, "bitfieldExtract") || !strcmp(name, "bitfieldInsert")) {
+			sappend(*out, !strcmp(name, "bitfieldExtract") ? "cf_bfe(" : "cf_bfi(");
+			for (int i = 0; i < argc; i++) {
+				if (i) sappend(*out, ", ");
+				cspv_tp_expr(g, args[i], 2);
+			}
+			spush(*out, ')');
+			return;
+		}
+	}
+
 	// atan with two arguments is atan2.
 	const char* rn = cspv_hlsl_intrin_rename(name);
 	if (!rn && !strcmp(name, "atan") && argc == 2) rn = "atan2";
@@ -8775,8 +9110,8 @@ static void cspv_hlsl_func(cspv_tp* g, cspv_decl* d)
 		cspv_tp_var(g, d->params[i].type, d->params[i].name);
 		apush(g->shadows, d->params[i].name);
 	}
-	sappend(ctx->tp_out, ")\n");
-	cspv_tp_block(g, d->body);
+	sappend(ctx->tp_out, d->body ? ")\n" : ");\n");
+	if (d->body) cspv_tp_block(g, d->body);
 	cspv_tp_pop_shadows(g);
 }
 
@@ -8856,6 +9191,23 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 		"uint cf_packSnorm2x16(float2 v) { int2 p = (int2)round(clamp(v, -1.0, 1.0) * 32767.0); return (uint)(p.x & 0xFFFF) | ((uint)(p.y & 0xFFFF) << 16); }\n"
 		"float2 cf_unpackSnorm2x16(uint u) { int2 p = int2(u << 16, u) >> 16; return clamp((float2)p / 32767.0, -1.0, 1.0); }\n"
 		"static uint cf_atomic_scratch_u; static int cf_atomic_scratch_i;\n");
+
+	// bitfieldExtract/bitfieldInsert for every int and uint width. A field of 0 bits is 0,
+	// and the masks shift right by 32 - bits so that a full 32-bit field needs no shift by 32.
+	if (ctx->uses_bitfield_ops) {
+		static const char* ut[4] = { "uint", "uint2", "uint3", "uint4" };
+		static const char* st[4] = { "int", "int2", "int3", "int4" };
+		for (int i = 0; i < 4; i++) {
+			sfmt_append(ctx->tp_out, "%s cf_bfe(%s v, int o, int b) { return b == 0 ? (%s)0 : (v >> o) & (0xFFFFFFFFu >> (32 - b)); }\n",
+				ut[i], ut[i], ut[i]);
+			sfmt_append(ctx->tp_out, "%s cf_bfe(%s v, int o, int b) { return b == 0 ? (%s)0 : (v << (32 - o - b)) >> (32 - b); }\n",
+				st[i], st[i], st[i]);
+			sfmt_append(ctx->tp_out, "%s cf_bfi(%s v, %s n, int o, int b) { uint m = b == 0 ? 0u : (0xFFFFFFFFu >> (32 - b)) << o; return (v & ~m) | ((n << o) & m); }\n",
+				ut[i], ut[i], ut[i]);
+			sfmt_append(ctx->tp_out, "%s cf_bfi(%s v, %s n, int o, int b) { int m = b == 0 ? 0 : (int)((0xFFFFFFFFu >> (32 - b)) << o); return (v & ~m) | ((n << o) & m); }\n",
+				st[i], st[i], st[i]);
+		}
+	}
 
 	// Image-size helpers for the image element types present.
 	{
@@ -8941,7 +9293,7 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 				sfmt_append(ctx->tp_out, "%sStructuredBuffer<%s> %s : register(%c%d, space%d);\n",
 					d->readonly ? "" : "RW", elem_name, resname,
 					d->readonly ? 't' : 'u', d->binding, d->set);
-				sfmt_append(ctx->tp_out, "uint %s_len() { uint c, s; %s.GetDimensions(c, s); return c; }\n", resname, resname);
+				sfmt_append(ctx->tp_out, "uint %s_len() { uint cf_n, cf_s; %s.GetDimensions(cf_n, cf_s); return cf_n; }\n", resname, resname);
 			} else {
 				// std140 offsets -> explicit packoffsets (HLSL cbuffer packing
 				// diverges from std140 for vec3-after-scalar and similar cases).
@@ -8990,6 +9342,13 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 			spush(ctx->tp_out, '\n');
 			cspv_hlsl_func(g, d);
 			break;
+
+		case CSPV_D_PROTO: {
+			cspv_decl fwd = cspv_tp_forward(ctx, d);
+			spush(ctx->tp_out, '\n');
+			cspv_hlsl_func(g, &fwd);
+			break;
+		}
 		}
 	}
 
@@ -9546,6 +9905,42 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 		}
 	}
 
+	// Integer bit ops. GLSL's counts and bit positions are int; cf_lsb and cf_msb (see the
+	// prologue) return all ones, -1, where there is no such bit.
+	{
+		const char* bit = NULL;
+		if (!strcmp(name, "bitCount")) bit = "popcount";
+		else if (!strcmp(name, "findLSB")) bit = "cf_lsb";
+		else if (!strcmp(name, "findMSB")) bit = "cf_msb";
+		if (bit && argc == 1) {
+			cspv_type* at = cspv_tp_rtype(g, args[0]);
+			int n = at ? cspv_num_components(at) : 1;
+			sfmt_append(*out, "%s(%s(", cspv_hlsl_type_name(cspv_vec_type(g->ctx, g->ctx->t_int, n)), bit);
+			cspv_tp_expr(g, args[0], 0);
+			sappend(*out, "))");
+			return;
+		}
+		if (!strcmp(name, "bitfieldReverse") && argc == 1) {
+			sappend(*out, "reverse_bits(");
+			cspv_tp_expr(g, args[0], 0);
+			spush(*out, ')');
+			return;
+		}
+		bool extract = !strcmp(name, "bitfieldExtract");
+		if ((extract && argc == 3) || (!strcmp(name, "bitfieldInsert") && argc == 4)) {
+			sappend(*out, extract ? "extract_bits(" : "insert_bits(");
+			for (int i = 0; i < argc; i++) {
+				bool count = i >= argc - 2; // The offset and the field width are uint in MSL.
+				if (i) sappend(*out, ", ");
+				if (count) sappend(*out, "uint(");
+				cspv_tp_expr(g, args[i], count ? 0 : 2);
+				if (count) spush(*out, ')');
+			}
+			spush(*out, ')');
+			return;
+		}
+	}
+
 	// Renames and the rest. Sampler-typed arguments expand into _tex/_smp pairs.
 	const char* rn = NULL;
 	if (!strcmp(name, "inversesqrt")) rn = "rsqrt";
@@ -9695,7 +10090,11 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 		"float3 cf_mod(float3 x, float y) { return x - y * floor(x / y); }\n"
 		"float4 cf_mod(float4 x, float y) { return x - y * floor(x / y); }\n"
 		"template <typename T> T cf_radians(T d) { return d * T(0.017453292519943295); }\n"
-		"template <typename T> T cf_degrees(T r) { return r * T(57.29577951308232); }\n");
+		"template <typename T> T cf_degrees(T r) { return r * T(57.29577951308232); }\n"
+		// findLSB/findMSB: ctz and clz count 32 for no bit; a negative findMSB operand
+		// looks for its highest 0 bit, the highest 1 of its complement.
+		"template <typename T> T cf_lsb(T x) { return select(T(ctz(x)), ~T(0), x == T(0)); }\n"
+		"template <typename T> T cf_msb(T x) { return T(31) - T(clz(select(x, ~x, x < T(0)))); }\n");
 
 	// ---- Program-scope declarations: user structs, uniform-block structs,
 	// const globals. Everything mutable lives inside cf_shader below. ----
@@ -11577,6 +11976,42 @@ static void cspv_wg_call(cspv_wg* g, cspv_expr* e)
 		return;
 	}
 
+	// Integer bit ops. GLSL's counts and bit positions are int (no bit found: -1, which a u32
+	// all-ones result converts to), its offsets and field widths int where WGSL's are u32.
+	{
+		const char* bit = NULL;
+		if (!strcmp(name, "bitCount")) bit = "countOneBits";
+		else if (!strcmp(name, "findLSB")) bit = "firstTrailingBit";
+		else if (!strcmp(name, "findMSB")) bit = "firstLeadingBit";
+		if (bit && argc == 1) {
+			cspv_type* at = cspv_wg_rtype(g, args[0]);
+			int n = at ? cspv_num_components(at) : 1;
+			sfmt_append(*out, "%s(%s(", cspv_wg_type(g, cspv_vec_type(ctx, ctx->t_int, n)), bit);
+			cspv_wg_expr(g, args[0], 0);
+			sappend(*out, "))");
+			return;
+		}
+		if (!strcmp(name, "bitfieldReverse") && argc == 1) {
+			sappend(*out, "reverseBits(");
+			cspv_wg_expr(g, args[0], 0);
+			spush(*out, ')');
+			return;
+		}
+		bool extract = !strcmp(name, "bitfieldExtract");
+		if ((extract && argc == 3) || (!strcmp(name, "bitfieldInsert") && argc == 4)) {
+			sappend(*out, extract ? "extractBits(" : "insertBits(");
+			for (int i = 0; i < argc; i++) {
+				bool count = i >= argc - 2;
+				if (i) sappend(*out, ", ");
+				if (count) sappend(*out, "u32(");
+				cspv_wg_expr(g, args[i], 0);
+				if (count) spush(*out, ')');
+			}
+			spush(*out, ')');
+			return;
+		}
+	}
+
 	if (!strcmp(name, "inverse")) {
 		cspv_type* at = cspv_wg_rtype(g, args[0]);
 		int n = at ? at->cols : 4;
@@ -12016,7 +12451,7 @@ static bool cspv_wg_module_name(cspv_wg* g, const char* name)
 	cspv_ctx* ctx = g->ctx;
 	for (int i = 0; i < (int)asize(ctx->decls); i++) {
 		cspv_decl* d = ctx->decls + i;
-		if (d->kind == CSPV_D_FUNC) continue;
+		if (d->kind == CSPV_D_FUNC || d->kind == CSPV_D_PROTO) continue;
 		if (d->name == name || d->instance_name == name) return true;
 		if (d->kind == CSPV_D_BLOCK && !d->instance_name) {
 			for (int j = 0; j < d->num_members; j++) {
@@ -13367,9 +13802,12 @@ static void cspv_init_types(cspv_ctx* ctx)
 	cspv_register_type(ctx, "mat3", ctx->t_mat[1]);
 	cspv_register_type(ctx, "mat4", ctx->t_mat[2]);
 	// Formatless placeholders; resolved to a per-format canonical type at the
-	// uniform declaration (which carries the layout format qualifier).
+	// uniform declaration (which carries the layout format qualifier). The u and i
+	// spellings, elem uint and int, insist on a format of their kind.
 	cspv_register_type(ctx, "image2D", cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, -1, CSPV_IDIM_2D));
 	cspv_register_type(ctx, "image3D", cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, -1, CSPV_IDIM_3D));
+	cspv_register_type(ctx, "uimage2D", cspv_make_type(ctx, CSPV_T_IMAGE2D, ctx->t_uint, -1, CSPV_IDIM_2D));
+	cspv_register_type(ctx, "iimage2D", cspv_make_type(ctx, CSPV_T_IMAGE2D, ctx->t_int, -1, CSPV_IDIM_2D));
 }
 
 static void cspv_add_builtin_input(cspv_ctx* ctx, const char* name, cspv_type* type, int builtin)
@@ -13527,6 +13965,7 @@ static void cspv_cleanup(cspv_ctx* ctx)
 	afree(ctx->body);
 	afree(ctx->local_vars);
 	afree(ctx->interface_ids);
+	afree(ctx->calls);
 	map_free(ctx->type_ids);
 	map_free(ctx->ptr_type_ids);
 	map_free(ctx->sampler_image_tids);
@@ -13631,6 +14070,7 @@ CSPV_Result cspv_compile_ex(const char* source, CSPV_Stage stage, const CSPV_Opt
 
 	cspv_advance(ctx); // Prime the first token.
 	cspv_gen_top_level(ctx);
+	cspv_check_functions(ctx);
 
 	if (!ctx->entry_func_id) {
 		cspv_errorf(ctx, 0, "no 'void main()' entry point defined");

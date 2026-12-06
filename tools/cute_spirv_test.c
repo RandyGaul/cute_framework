@@ -3341,6 +3341,417 @@ static void test_storage_images_emitters(void)
 	}
 }
 
+//--------------------------------------------------------------------------------------------------
+// Integer bit functions, bool conversions, function prototypes, constant expressions in layout
+// qualifiers, and uimage2D.
+
+#define SPV_OP_EXT_INST 12
+#define SPV_OP_SELECT 169
+#define SPV_OP_INOTEQUAL 171
+#define SPV_OP_FUNORD_NOTEQUAL 183
+#define SPV_OP_BITFIELD_INSERT 201
+#define SPV_OP_BITFIELD_SEXTRACT 202
+#define SPV_OP_BITFIELD_UEXTRACT 203
+#define SPV_OP_BIT_REVERSE 204
+#define SPV_OP_BIT_COUNT 205
+#define GLSL_STD_450_FIND_ILSB 73
+#define GLSL_STD_450_FIND_SMSB 74
+#define GLSL_STD_450_FIND_UMSB 75
+
+static int spirv_count(const uint32_t* words, size_t count, int opcode)
+{
+	int k = 0;
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) break;
+		if ((int)(words[i] & 0xFFFF) == opcode) k++;
+		i += n;
+	}
+	return k;
+}
+
+static bool spirv_has_ext_inst(const uint32_t* words, size_t count, uint32_t inst)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_EXT_INST && n >= 5 && words[i + 4] == inst) return true;
+		i += n;
+	}
+	return false;
+}
+
+static CSPV_Result s_compile_with(CSPV_Stage stage, const char* src, bool es, bool wgsl)
+{
+	CSPV_Options o;
+	memset(&o, 0, sizeof(o));
+	o.emit_glsl300 = es;
+	o.emit_wgsl = wgsl;
+	CSPV_Result r = cspv_compile_ex(src, stage, &o);
+	CHECK_MSG(r.success, r.error_message);
+	if (r.success && r.wgsl) CHECK(validate_wgsl(r.wgsl));
+	return r;
+}
+
+// Every bit function, int and uint, scalar and vector.
+#define CS_BITS \
+	"layout(local_size_x = 8) in;\n" \
+	"layout(std430, set = 1, binding = 0) buffer Ints { ivec4 ints[]; };\n" \
+	"layout(std430, set = 1, binding = 1) buffer Uints { uvec4 uints[]; };\n" \
+	"void main() {\n" \
+	"	uint i = gl_GlobalInvocationID.x;\n" \
+	"	int v = int(i) - 4;\n" \
+	"	uint u = i * 0x01010101u;\n" \
+	"	ints[i] = ivec4(bitCount(v), findLSB(v), findMSB(v), bitfieldExtract(v, 1, 3));\n" \
+	"	ints[i + 8u] = ivec4(bitCount(ivec3(v, -v, 3)), bitfieldReverse(v)) + ivec4(findMSB(uvec2(u, 7u)), findLSB(uvec2(u)));\n" \
+	"	uints[i] = uvec4(bitfieldExtract(u, 4, 8), bitfieldInsert(u, 7u, 8, 4), bitfieldReverse(u), uint(bitCount(u) + findLSB(u) + findMSB(u)));\n" \
+	"	ivec2 w = bitfieldInsert(ivec2(v), ivec2(-1), 30, 2);\n" \
+	"	uints[i + 8u] = uvec4(uvec2(w), bitfieldExtract(uvec2(u), 28, 4));\n" \
+	"}\n"
+
+static void test_bit_functions(void)
+{
+	// SPIR-V: the core bit instructions and GLSL.std.450's Find*sb, signed or unsigned by the
+	// operand. bitCount/findLSB/findMSB yield int components whatever the operand's sign.
+	{
+		CSPV_Result r = cspv_compile(CS_BITS, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BIT_COUNT) == 3);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_SEXTRACT) == 1);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_UEXTRACT) == 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_INSERT) == 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BIT_REVERSE) == 2);
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_ILSB));
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_SMSB));
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_UMSB));
+		}
+		cspv_free(&r);
+	}
+	// HLSL: countbits/firstbitlow/firstbithigh/reversebits return uint, cast to GLSL's int
+	// results; the bitfield functions call helpers emitted only when used. MSL: popcount and
+	// extract/insert/reverse_bits, with cf_lsb/cf_msb for the -1 cases.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_BITS);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "int4(((int)countbits(v)), ((int)firstbitlow(v)), ((int)firstbithigh(v)), cf_bfe(v, 1, 3))") != NULL);
+			CHECK(strstr(r.hlsl, "((int3)countbits(int3(v, -v, 3)))") != NULL);
+			CHECK(strstr(r.hlsl, "((int)reversebits(v))") != NULL);
+			CHECK(strstr(r.hlsl, "((int2)firstbithigh(uint2(u, 7u)))") != NULL);
+			CHECK(strstr(r.hlsl, "cf_bfi(u, 7u, 8, 4), reversebits(u)") != NULL);
+			CHECK(strstr(r.hlsl, "uint cf_bfe(uint v, int o, int b)") != NULL);
+			CHECK(strstr(r.hlsl, "int2 cf_bfi(int2 v, int2 n, int o, int b)") != NULL);
+			CHECK(strstr(r.msl, "int4(int(popcount(v)), int(cf_lsb(v)), int(cf_msb(v)), extract_bits(v, uint(1), uint(3)))") != NULL);
+			CHECK(strstr(r.msl, "insert_bits(u, 7u, uint(8), uint(4)), reverse_bits(u)") != NULL);
+			CHECK(strstr(r.msl, "int2(cf_msb(uint2(u, 7u)))") != NULL);
+			CHECK(strstr(r.msl, "template <typename T> T cf_lsb(T x)") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer Ints { int ints[]; };\n"
+			"void main() { ints[0] = bitCount(ints[1]); }\n");
+		if (r.success) CHECK(strstr(r.hlsl, "cf_bfe") == NULL);
+		cspv_free(&r);
+	}
+	// WGSL: the native functions, offsets and widths as u32.
+	{
+		CSPV_Result r = s_compile_with(CSPV_STAGE_COMPUTE, CS_BITS, false, true);
+		if (r.success) {
+			CHECK(strstr(r.wgsl, "vec4i(i32(countOneBits(v)), i32(firstTrailingBit(v)), i32(firstLeadingBit(v)), extractBits(v, u32(1), u32(3)))") != NULL);
+			CHECK(strstr(r.wgsl, "insertBits(u, 7u, u32(8), u32(4)), reverseBits(u)") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// GLSL ES 3.00 has none of them (they arrived in ES 3.10); a user function of the name is fine.
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_glsl300 = true;
+		expect_err_ex(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) flat in int v_i;\n"
+			FS_MAIN("result = vec4(float(bitCount(v_i)));"), "'bitCount' is not available in GLSL ES 3.00 output", &o);
+		expect_es_err(
+			"layout(local_size_x = 8) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer Out { uvec4 data[]; };\n"
+			"void main() { data[gl_GlobalInvocationID.x] = uvec4(findMSB(gl_GlobalInvocationID.x)); }\n",
+			"'findMSB' is not available in GLSL ES 3.00 output");
+		CSPV_Result r = s_compile_with(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) flat in int v_i;\n"
+			"int bitCount(int x) { return x + 1; }\n"
+			FS_MAIN("result = vec4(float(bitCount(v_i)));"), true, false);
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitCount(1.0)));"), "'bitCount' requires an int or uint argument");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(findLSB(true)));"), "'findLSB' requires an int or uint argument");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldExtract(5u, 1u, 2)));"), "cannot convert 'uint' to 'int'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldInsert(5u, 1.0, 0, 1)));"), "cannot convert 'float' to 'uint'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(findMSB(1, 2)));"), "expects 1 argument");
+}
+
+static void test_bool_conversions(void)
+{
+	// Constructors convert bools to numbers (1 or 0) and numbers to bools (true unless 0),
+	// scalars and vectors: OpSelect one way, OpINotEqual/OpFUnordNotEqual the other.
+	const char* src =
+		"layout(location = 0) flat in int v_i;\n"
+		"layout(location = 1) in vec2 v_f;\n"
+		FS_MAIN("bool b = v_i > 2;\n"
+		        "bvec3 bv = bvec3(b, !b, v_f.x > 0.5);\n"
+		        "uint u = uint(b) + uint(bool(v_i));\n"
+		        "int i = int(b) * 3;\n"
+		        "float f = float(b) + float(bool(v_f.y));\n"
+		        "uvec3 uv = uvec3(bv);\n"
+		        "bvec2 nz = bvec2(ivec2(v_i, 0));\n"
+		        "result = vec4(float(u), float(i), f, float(uv.x + uv.y)) + vec4(vec2(bvec2(v_f)), vec2(nz)) + vec4(b, 1.0, bv.xy);");
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_FRAGMENT);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_SELECT) >= 6);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_INOTEQUAL) >= 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_FUNORD_NOTEQUAL) >= 2);
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "uint u = (uint)(b) + (uint)((bool)(v_i));") != NULL);
+			CHECK(strstr(r.hlsl, "uint3 uv = (uint3)(bv);") != NULL);
+			CHECK(strstr(r.msl, "uint u = uint(b) + uint(bool(v_i));") != NULL);
+			CHECK(strstr(r.msl, "uint3 uv = uint3(bv);") != NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT, src, true, true);
+		if (r.success) {
+			CHECK(strstr(r.glsl300, "uint u = uint(b) + uint(bool(") != NULL);
+			CHECK(strstr(r.wgsl, "var u: u32 = u32(b) + u32(bool(") != NULL);
+			CHECK(strstr(r.wgsl, "vec3u(bv)") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; uint u = b;"), "cannot convert 'bool' to 'uint'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = 1;"), "cannot convert 'int' to 'bool'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(1.0) + true;"), "invalid operands");
+}
+
+#define FS_PROTOTYPES \
+	"float shade(float x);\n" \
+	"float shade(int n, float x);\n" \
+	"vec2 halve(vec2);\n" \
+	"void accumulate(inout float acc, float x);\n" \
+	"layout(location = 0) in vec2 v_uv;\n" \
+	"layout(location = 0) out vec4 result;\n" \
+	"void main() {\n" \
+	"	float acc = shade(v_uv.x);\n" \
+	"	accumulate(acc, shade(2, v_uv.y));\n" \
+	"	result = vec4(halve(v_uv), acc, unused(1.0, 2.0));\n" \
+	"}\n" \
+	"float shade(float x) { return x * 0.5; }\n" \
+	"float shade(int n, float x) { return float(n) * shade(x); }\n" \
+	"vec2 halve(vec2 v) { return v * 0.5; }\n" \
+	"void accumulate(inout float acc, float x) { acc += x; }\n" \
+	"float shade(float x);\n"
+
+static void test_prototypes(void)
+{
+	// A prototype makes a function callable before its definition. Parameters may be unnamed
+	// (in a definition too, for one it does not use), and declaring a function again changes
+	// nothing.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"float unused(float, float y);\n"
+		FS_PROTOTYPES
+		"float unused(float, float y) { return y; }\n");
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT,
+			"float unused(float, float y);\n"
+			FS_PROTOTYPES
+			"float unused(float, float y) { return y; }\n");
+		if (r.success) {
+			// HLSL and GLSL ES print forward declarations where the prototypes were, in the
+			// definitions' own words; MSL's member functions need none.
+			const char* fwd = strstr(r.hlsl, "float shade(float x);\n");
+			const char* body = strstr(r.hlsl, "void cf_main_()");
+			const char* def = strstr(r.hlsl, "float shade(float x)\n{");
+			CHECK(fwd && body && def && fwd < body && body < def);
+			CHECK(strstr(r.hlsl, "float unused(float cf_param0, float y);\n") != NULL);
+			CHECK(strstr(r.hlsl, "void accumulate(inout float acc, float x);\n") != NULL);
+			CHECK(strstr(r.hlsl, "float2 halve(float2 v);\n") != NULL);
+			CHECK(strstr(r.msl, "float shade(float x) thread\n") != NULL);
+			CHECK(strstr(r.msl, "float shade(float x);") == NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT,
+			"float unused(float, float y);\n"
+			FS_PROTOTYPES
+			"float unused(float, float y) { return y; }\n", true, true);
+		if (r.success) {
+			const char* fwd = strstr(r.glsl300, "float shade(float x);\n");
+			const char* def = strstr(r.glsl300, "float shade(float x)\n{");
+			CHECK(fwd && def && fwd < def);
+		}
+		cspv_free(&r);
+	}
+	// Functions calling each other through prototypes, without a cycle.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"float a(float x);\n"
+		"float b(float x);\n"
+		"float c(float x) { return a(x) + b(x); }\n"
+		"float a(float x) { return b(x) * 2.0; }\n"
+		"float b(float x) { return x + 1.0; }\n"
+		FS_MAIN("result = vec4(c(1.0));"));
+
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n" FS_MAIN("result = vec4(1.0);"), "function 'f' is declared but never defined");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n" FS_MAIN("result = vec4(f(1.0));"), "function 'f' is declared but never defined");
+	// A prototype allows a call cycle, which every target forbids.
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n"
+		"float f(float x) { return x > 0.0 ? f(x - 1.0) : 0.0; }\n"
+		FS_MAIN("result = vec4(f(3.0));"), "'f' calls itself, directly or through other functions; recursion is not supported");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float g(float x);\n"
+		"float f(float x) { return g(x); }\n"
+		"float g(float x) { return f(x); }\n"
+		FS_MAIN("result = vec4(1.0);"), "calls itself, directly or through other functions");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n"
+		"int f(float x) { return 1; }\n"
+		FS_MAIN("result = vec4(1.0);"), "'f' is declared returning 'float' and 'int'");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"void f(out float x);\n"
+		"void f(float x) { }\n"
+		FS_MAIN("result = vec4(1.0);"), "'f' is declared with different in/out/inout qualifiers for parameter 1");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x) { return x; }\n"
+		"float f(float x);\n"
+		"float f(float x) { return x; }\n"
+		FS_MAIN("result = vec4(1.0);"), "redefinition of 'f'");
+}
+
+static void test_layout_constant_expressions(void)
+{
+	// Layout values are integer constant expressions: literals, macros, const globals,
+	// arithmetic, shifts, bitwise operators and parentheses.
+	{
+		CSPV_Result r = cspv_compile(
+			"#define BASE 1\n"
+			"#define WIDE 16\n"
+			"const int K = 2;\n"
+			"layout(local_size_x = WIDE / 2, local_size_y = (BASE << 1) + K % 2, local_size_z = ~(-3)) in;\n"
+			"layout(std430, set = BASE, binding = BASE - 1) buffer A { uint a[]; };\n"
+			"layout(set = K, binding = (K - 1) | 0) uniform U { vec4 u; };\n"
+			"void main() { a[0] = uint(u.x); }\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(r.reflection.local_size[0] == 8 && r.reflection.local_size[1] == 2 && r.reflection.local_size[2] == 2);
+			CHECK(asize(r.reflection.storage_buffers) == 1);
+			if (asize(r.reflection.storage_buffers) == 1) {
+				CHECK(r.reflection.storage_buffers[0].set == 1 && r.reflection.storage_buffers[0].binding == 0);
+			}
+			CHECK(asize(r.reflection.uniform_blocks) == 1);
+			if (asize(r.reflection.uniform_blocks) == 1) {
+				CHECK(r.reflection.uniform_blocks[0].set == 2 && r.reflection.uniform_blocks[0].binding == 1);
+			}
+		}
+		cspv_free(&r);
+	}
+	// uint operands fold as unsigned (0xFFFFFFF0u / 0x10000000u is 15, not -16 / 2^28 = 0), and
+	// a shift has its left operand's type, as array sizes show too.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(location = 0xFFFFFFF0u / 0x10000000u) in vec4 in_pos;\n"
+			"layout(set = 1, binding = 0) uniform U { vec4 u_v[(0xFFFFFFFFu >> 30) + (-8 >> 1) + 4]; };\n"
+			"void main() { gl_Position = in_pos + u_v[2]; }\n", CSPV_STAGE_VERTEX);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(asize(r.reflection.inputs) == 1 && r.reflection.inputs[0].location == 15);
+			CHECK(asize(r.reflection.uniform_members) == 1 && r.reflection.uniform_members[0].array_length == 3);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 8 / 0) in;\nvoid main() { }\n", "division by zero in a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 8 % (2 - 2)) in;\nvoid main() { }\n", "division by zero in a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(std430, set = 1, binding = 1 - 2) buffer A { uint a[]; };\n"
+		"void main() { }\n", "layout qualifier 'binding' cannot be negative");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 2.0) in;\nvoid main() { }\n", "expected an integer constant expression for layout qualifier 'local_size_x'");
+	expect_err(CSPV_STAGE_COMPUTE, "int n = 4;\nlayout(local_size_x = n) in;\nvoid main() { }\n", "expected a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = true + 1) in;\nvoid main() { }\n", "invalid operands in a constant expression");
+}
+
+static void test_uimage2d(void)
+{
+	// uimage2D is image2D spelled for the unsigned integer formats; both name the same image.
+	const char* src =
+		"layout(local_size_x = 8, local_size_y = 8) in;\n"
+		"layout(set = 1, binding = 0, r32ui) uniform uimage2D u_counts;\n"
+		"layout(set = 1, binding = 1, rgba8ui) uniform writeonly uimage2D u_ids;\n"
+		"layout(set = 1, binding = 2, r32ui) uniform image2D u_same;\n"
+		"void main() {\n"
+		"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+		"	uvec4 c = imageLoad(u_counts, p);\n"
+		"	imageStore(u_ids, p, c + uvec4(1u));\n"
+		"	imageStore(u_counts, p, c + imageLoad(u_same, p));\n"
+		"}\n";
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_TYPE_IMAGE) == 2);
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 33));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 32));
+			CHECK(asize(r.reflection.storage_images) == 3);
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "RWTexture2D<uint> u_counts : register(u0, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture2D<uint4> u_ids : register(u1, space1);") != NULL);
+			CHECK(strstr(r.msl, "texture2d<uint, access::read_write> u_counts;") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0, rgba8) uniform uimage2D u_img;\n"
+		"void main() { }\n", "uimage2D 'u_img' needs an unsigned integer format (r32ui or rgba8ui)");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0, r32ui) uniform iimage2D u_img;\n"
+		"void main() { }\n", "iimage2D 'u_img' needs a signed integer format, which this dialect does not have");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0) uniform uimage2D u_img;\n"
+		"void main() { }\n", "requires a format");
+}
+
+static void test_hlsl_buffer_length_helpers(void)
+{
+	// The per-buffer _len() helpers name their locals apart from any buffer: a buffer named c
+	// or s once shadowed them.
+	CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+		"layout(std430, set = 1, binding = 1) buffer S { uint s[]; };\n"
+		"void main() { c[0] = s[0]; }\n");
+	if (r.success) {
+		CHECK(strstr(r.hlsl, "uint c_len() { uint cf_n, cf_s; c.GetDimensions(cf_n, cf_s); return cf_n; }") != NULL);
+		CHECK(strstr(r.hlsl, "uint s_len() { uint cf_n, cf_s; s.GetDimensions(cf_n, cf_s); return cf_n; }") != NULL);
+	}
+	cspv_free(&r);
+}
+
 int main(void)
 {
 	detect_spirv_val();
@@ -3383,6 +3794,12 @@ int main(void)
 	TEST(test_frag_depth);
 	TEST(test_storage_images);
 	TEST(test_storage_images_emitters);
+	TEST(test_bit_functions);
+	TEST(test_bool_conversions);
+	TEST(test_prototypes);
+	TEST(test_layout_constant_expressions);
+	TEST(test_uimage2d);
+	TEST(test_hlsl_buffer_length_helpers);
 
 	if (g_has_naga) {
 		printf("\nWGSL validated by naga:\n");
