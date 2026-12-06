@@ -3047,6 +3047,300 @@ static void test_wgsl_no_dead_return(void)
 	cspv_free(&r);
 }
 
+//--------------------------------------------------------------------------------------------------
+// Storage images: image3D next to image2D, and the r8/rg8 formats.
+
+#define SPV_OP_CAPABILITY 17
+#define SPV_OP_TYPE_IMAGE 25
+#define SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS 49
+#define SPV_DIM_2D 1
+#define SPV_DIM_3D 2
+
+static bool spirv_has_capability(const uint32_t* words, size_t count, uint32_t cap)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_CAPABILITY && words[i + 1] == cap) return true;
+		i += n;
+	}
+	return false;
+}
+
+// A storage (Sampled = 2) OpTypeImage of the given Dim and ImageFormat.
+static bool spirv_has_storage_image(const uint32_t* words, size_t count, uint32_t dim, uint32_t format)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_TYPE_IMAGE && n == 9 && words[i + 3] == dim && words[i + 7] == 2 && words[i + 8] == format) return true;
+		i += n;
+	}
+	return false;
+}
+
+static const CSPV_ReflectionResource* find_storage_image(const CSPV_Result* r, const char* name)
+{
+	for (int i = 0; i < (int)asize(r->reflection.storage_images); i++) {
+		if (!strcmp(r->reflection.storage_images[i].name, name)) return r->reflection.storage_images + i;
+	}
+	return NULL;
+}
+
+// A compute shader with one image3D of each kind: readonly, write-only narrow, read-write
+// four-component float and narrow uint.
+#define CS_IMAGE3D \
+	"layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;\n" \
+	"layout(set = 0, binding = 0, r32f) uniform readonly image3D u_density;\n" \
+	"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_bricks;\n" \
+	"layout(set = 1, binding = 1, rgba16f) uniform image3D u_light;\n" \
+	"layout(set = 1, binding = 2, r32ui) uniform image3D u_counts;\n" \
+	"void main() {\n" \
+	"	ivec3 p = ivec3(gl_GlobalInvocationID);\n" \
+	"	ivec3 n = imageSize(u_bricks);\n" \
+	"	if (any(greaterThanEqual(p, n))) return;\n" \
+	"	vec4 d = imageLoad(u_density, p);\n" \
+	"	imageStore(u_bricks, p, vec4(d.x * 0.5));\n" \
+	"	imageStore(u_light, p, imageLoad(u_light, p) + d);\n" \
+	"	imageStore(u_counts, p, imageLoad(u_counts, p) + uvec4(uint(n.z)));\n" \
+	"}\n"
+
+static void test_storage_images(void)
+{
+	// image3D: OpTypeImage Dim3D with ivec3 coordinates and sizes, per format.
+	{
+		CSPV_Result r = cspv_compile(CS_IMAGE3D, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 3));  // r32f
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 15)); // r8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 2));  // rgba16f
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 33)); // r32ui
+			CHECK(!spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 15));
+			CHECK(spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+			CHECK(asize(r.reflection.storage_images) == 4);
+			const CSPV_ReflectionResource* d = find_storage_image(&r, "u_density");
+			CHECK(d && d->readonly && d->set == 0 && d->binding == 0);
+			const CSPV_ReflectionResource* c = find_storage_image(&r, "u_counts");
+			CHECK(c && !c->readonly && c->set == 1 && c->binding == 2);
+		}
+		cspv_free(&r);
+	}
+	// One format in two dims is two image types; rg8 and r8 need StorageImageExtendedFormats.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"layout(set = 1, binding = 1, rg8) uniform image2D u_pair;\n"
+			"layout(set = 1, binding = 2, r8) uniform writeonly image3D u_vol;\n"
+			"void main() {\n"
+			"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+			"	vec4 v = imageLoad(u_pair, p);\n"
+			"	imageStore(u_mask, p, vec4(v.x));\n"
+			"	imageStore(u_pair, p, v.yxzw);\n"
+			"	imageStore(u_vol, ivec3(p, imageSize(u_vol).z - 1), v);\n"
+			"}\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 15)); // r8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 13)); // rg8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 15));
+			CHECK(spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+		}
+		cspv_free(&r);
+	}
+	// The core formats need no extra capability, in either dim.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(local_size_x = 4) in;\n"
+			"layout(set = 1, binding = 0, rgba8) uniform writeonly image3D u_vol;\n"
+			"void main() { imageStore(u_vol, ivec3(gl_GlobalInvocationID), vec4(1.0)); }\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 4));
+			CHECK(!spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+		}
+		cspv_free(&r);
+	}
+	// Graphics stages read image3D like image2D: readonly, in their resource set.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"layout(location = 0) in vec3 v_pos;\n"
+		"layout(set = 2, binding = 0, r8) uniform readonly image3D u_vol;\n"
+		FS_MAIN("result = imageLoad(u_vol, ivec3(v_pos * vec3(imageSize(u_vol))));"));
+
+	// Coordinates and sizes have the image's dimension.
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_vol;\n"
+		"void main() { imageStore(u_vol, ivec2(0), vec4(1.0)); }\n", "cannot convert 'ivec2' to 'ivec3'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_vol;\n"
+		"layout(std430, set = 1, binding = 1) buffer Out { ivec2 sizes[]; };\n"
+		"void main() { sizes[0] = imageSize(u_vol); }\n", "cannot convert 'ivec3' to 'ivec2'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform image2D u_img;\n"
+		"void main() { vec4 v = imageLoad(u_img, ivec3(0)); }\n", "cannot convert 'ivec3' to 'ivec2'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0) uniform image3D u_vol;\n"
+		"void main() { }\n", "requires a format");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8i) uniform image3D u_vol;\n"
+		"void main() { }\n", "unsupported layout qualifier 'r8i'");
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_hlsl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 4) in;\n"
+			"void put(image3D v) { }\n"
+			"void main() { }\n", "image3D function parameters are not supported in HLSL output", &o);
+		o.emit_hlsl = false;
+		o.emit_msl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 4) in;\n"
+			"void put(image3D v) { }\n"
+			"void main() { }\n", "image3D function parameters are not supported in MSL output", &o);
+	}
+}
+
+static void test_storage_images_emitters(void)
+{
+	// HLSL: RWTexture3D/Texture3D with the 2D element types (r8 is unorm float, like rgba8's
+	// unorm float4), a 3D cf_imgsize; MSL: texture3d with uint3 coordinates.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_IMAGE3D);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "Texture3D<float> u_density : register(t0, space0);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<unorm float> u_bricks : register(u0, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<float4> u_light : register(u1, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<uint> u_counts : register(u2, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "int3 cf_imgsize(RWTexture3D<unorm float> t) { uint w, h, d; t.GetDimensions(w, h, d); return int3(w, h, d); }") != NULL);
+			CHECK(strstr(r.hlsl, "int3 n = cf_imgsize(u_bricks);") != NULL);
+			CHECK(strstr(r.msl, "texture3d<float, access::read> u_density;") != NULL);
+			CHECK(strstr(r.msl, "texture3d<float, access::read_write> u_bricks;") != NULL);
+			CHECK(strstr(r.msl, "texture3d<uint, access::read_write> u_counts;") != NULL);
+			CHECK(strstr(r.msl, "u_density.read(uint3(p))") != NULL);
+			CHECK(strstr(r.msl, ", uint3(p))") != NULL);
+			CHECK(strstr(r.msl, "u_bricks.get_depth()") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// HLSL images of fewer than four components hold that many: imageLoad pads to GLSL's
+	// texel with (0, 0, 1), imageStore keeps the image's own components. Four-component
+	// images index as they are.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_IMAGE3D);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float4 d = float4(u_density[p], 0.0, 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "u_bricks[p] = (") != NULL);
+			CHECK(strstr(r.hlsl, "uint4(u_counts[p], 0u, 0u, 1u)") != NULL);
+			CHECK(strstr(r.hlsl, "u_light[p] = u_light[p] + d;") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_FRAGMENT,
+			"layout(set = 2, binding = 0, rg16f) uniform readonly image2D u_rg;\n"
+			"layout(set = 2, binding = 1, r32f) uniform readonly image2D u_r;\n"
+			FS_MAIN("vec4 a = imageLoad(u_rg, ivec2(gl_FragCoord.xy)); result = a + imageLoad(u_r, ivec2(0));"));
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float4 a = float4(u_rg[(int2)(gl_FragCoord.xy)], 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "result = a + float4(u_r[(int2)(0)], 0.0, 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.msl, "u_rg.read(uint2(") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"layout(set = 1, binding = 1, rg8) uniform image2D u_pair;\n"
+			"void main() {\n"
+			"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+			"	vec4 v = imageLoad(u_pair, p);\n"
+			"	imageStore(u_mask, p, v);\n"
+			"	imageStore(u_pair, p, v.yxzw);\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "RWTexture2D<unorm float> u_mask") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture2D<unorm float2> u_pair") != NULL);
+			CHECK(strstr(r.hlsl, "float4 v = float4(u_pair[p], 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "u_mask[p] = (v).x;") != NULL);
+			CHECK(strstr(r.hlsl, "u_pair[p] = (v.yxzw).xy;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::read_write> u_pair") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// WGSL: texture_storage_3d, texture_3d load sides for split images, vec3i sizes, and the
+	// binding's dim in reflection; r8/rg8 are r8unorm/rg8unorm.
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_wgsl = true;
+		CSPV_Result r = cspv_compile_ex(CS_IMAGE3D, CSPV_STAGE_COMPUTE, &o);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			const char* s = r.wgsl;
+			CHECK(validate_wgsl(s));
+			CHECK(strstr(s, "var u_density: texture_storage_3d<r32float, read>;") != NULL);
+			CHECK(strstr(s, "var u_bricks: texture_storage_3d<r8unorm, write>;") != NULL);
+			CHECK(strstr(s, "var u_light: texture_storage_3d<rgba16float, write>;") != NULL);
+			CHECK(strstr(s, "var cspv_ld_u_light: texture_3d<f32>;") != NULL);
+			CHECK(strstr(s, "var u_counts: texture_storage_3d<r32uint, read_write>;") != NULL);
+			CHECK(strstr(s, "textureLoad(cspv_ld_u_light, p, 0)") != NULL);
+			CHECK(strstr(s, "vec3i(textureDimensions(u_bricks))") != NULL);
+			const CSPV_WgslBinding* b = find_wgsl_binding(&r, "u_bricks", CSPV_WGSL_STORAGE_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_3D && b->image_format == 15 && !strcmp(b->format, "r8unorm"));
+			b = find_wgsl_binding(&r, "u_light", CSPV_WGSL_SPLIT_LOAD_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_3D);
+			CHECK(asize(r.reflection.wgsl_splits) == 1);
+		}
+		cspv_free(&r);
+		r = cspv_compile_ex(
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, rg8) uniform writeonly image2D u_pair;\n"
+			"void main() { imageStore(u_pair, ivec2(gl_GlobalInvocationID.xy), vec4(0.5)); }\n", CSPV_STAGE_COMPUTE, &o);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(strstr(r.wgsl, "texture_storage_2d<rg8unorm, write>") != NULL);
+			const CSPV_WgslBinding* b = find_wgsl_binding(&r, "u_pair", CSPV_WGSL_STORAGE_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_2D && b->image_format == 13);
+		}
+		cspv_free(&r);
+	}
+	// GLSL ES 3.00: the compute capture pass records 2D texel targets only, so image3D is
+	// rejected there, as graphics stages reject every storage image. r8 image2D writes are
+	// ordinary float sites.
+	expect_es_err(CS_IMAGE3D, "compute shaders using image3D 'u_density' cannot run on GLES3");
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_glsl300 = true;
+		expect_err_ex(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) in vec3 v_pos;\n"
+			"layout(set = 2, binding = 0, r8) uniform readonly image3D u_vol;\n"
+			FS_MAIN("result = imageLoad(u_vol, ivec3(v_pos));"), "storage image 'u_vol' is not supported in GLSL ES 3.00 output", &o);
+	}
+	{
+		CSPV_Result r = s_compile_es(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"void main() { imageStore(u_mask, ivec2(gl_GlobalInvocationID.xy), vec4(0.25)); }\n");
+		if (r.success) {
+			CHECK(asize(r.reflection.write_sites) == 1);
+			if (asize(r.reflection.write_sites) == 1) {
+				CHECK(r.reflection.write_sites[0].image_format == 15);
+				CHECK(r.reflection.write_sites[0].type == CSPV_WRITE_FLOAT);
+			}
+		}
+		cspv_free(&r);
+	}
+}
+
 int main(void)
 {
 	detect_spirv_val();
@@ -3087,6 +3381,8 @@ int main(void)
 	TEST(test_emitters);
 	TEST(test_compute_es);
 	TEST(test_frag_depth);
+	TEST(test_storage_images);
+	TEST(test_storage_images_emitters);
 
 	if (g_has_naga) {
 		printf("\nWGSL validated by naga:\n");

@@ -3,7 +3,7 @@
 		Licensing information can be found at the end of the file.
 	------------------------------------------------------------------------------
 
-	cute_spirv.h - v1.11
+	cute_spirv.h - v1.12
 
 	To create implementation (the function definitions)
 		#define CUTE_SPIRV_IMPLEMENTATION
@@ -134,6 +134,15 @@
 		                  plus a texture_2d load side (reflection.wgsl_splits). Atomics,
 		                  shared memory, out/inout parameters, overloads, fall-through
 		                  switches and std140/std430 layouts are all carried across.
+		1.12 (12/06/2026) image3D storage images on every backend (SPIR-V Dim3D, HLSL
+		                  RWTexture3D/Texture3D, MSL texture3d, WGSL texture_storage_3d
+		                  with a texture_3d load side when split; the ES 3.00 capture
+		                  pass rejects them) with ivec3 coordinates and sizes, and the
+		                  r8/rg8 image formats. Fix: HLSL imageLoad of an image with
+		                  fewer than four components (r32f, rg16f, r32ui, ...) returned
+		                  the narrow value instead of GLSL's texel padded with (0, 0, 1),
+		                  so `vec4 v = imageLoad(img, p)` splatted red or failed to
+		                  compile; imageStore now writes just the image's components.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -240,10 +249,10 @@ typedef enum CSPV_WgslBindingKind
 {
 	CSPV_WGSL_SAMPLED_TEXTURE,    // texture_2d/cube/3d/2d_array<f32|u32>, or texture_depth_*.
 	CSPV_WGSL_SAMPLER,            // sampler, or sampler_comparison (`comparison`).
-	CSPV_WGSL_STORAGE_TEXTURE,    // texture_storage_2d<format, access>.
+	CSPV_WGSL_STORAGE_TEXTURE,    // texture_storage_2d/3d<format, access>.
 	CSPV_WGSL_STORAGE_BUFFER,     // var<storage, read> or var<storage, read_write>.
 	CSPV_WGSL_UNIFORM_BUFFER,     // var<uniform>; std140-equivalent layout.
-	CSPV_WGSL_SPLIT_LOAD_TEXTURE, // texture_2d<f32|u32>: the load side of a split storage image.
+	CSPV_WGSL_SPLIT_LOAD_TEXTURE, // texture_2d/3d<f32|u32>: the load side of a split storage image.
 } CSPV_WgslBindingKind;
 
 typedef enum CSPV_WgslTextureDim
@@ -275,7 +284,7 @@ typedef struct CSPV_WgslBinding
 	int slot;                        // The resource's GLSL binding in its set.
 	int binding;                     // The WGSL @binding.
 	CSPV_WgslBindingKind kind;
-	CSPV_WgslTextureDim dim;         // Sampled textures.
+	CSPV_WgslTextureDim dim;         // Sampled, storage and split-load textures.
 	CSPV_WgslSampleType sample_type; // Sampled and split-load textures.
 	bool comparison;                 // Samplers: sampler_comparison.
 	CSPV_WgslAccess access;          // Storage textures and storage buffers.
@@ -298,7 +307,7 @@ typedef struct CSPV_WgslSplit
 typedef struct CSPV_Reflection
 {
 	CK_DYNA CSPV_ReflectionResource* samplers;        // Combined image samplers.
-	CK_DYNA CSPV_ReflectionResource* storage_images;  // image2D uniforms.
+	CK_DYNA CSPV_ReflectionResource* storage_images;  // image2D/image3D uniforms.
 	CK_DYNA CSPV_ReflectionResource* storage_buffers; // SSBOs.
 	CK_DYNA CSPV_ReflectionBlock* uniform_blocks;
 	CK_DYNA CSPV_ReflectionMember* uniform_members;   // All blocks, tightly packed.
@@ -765,8 +774,16 @@ typedef enum cspv_type_kind
 	CSPV_T_SAMPLER2D,
 	CSPV_T_ARRAY,     // elem = element type, cols = length (canonicalized per (elem, len); -1 = runtime).
 	CSPV_T_STRUCT,    // Nominal; one cspv_type per declaration.
-	CSPV_T_IMAGE2D,   // Storage image; cols = SPIR-V image format (-1 = formatless placeholder).
+	CSPV_T_IMAGE2D,   // Storage image; cols = SPIR-V image format (-1 = formatless placeholder), rows = CSPV_IDIM_*.
 } cspv_type_kind;
+
+// Storage image dimensionality, stored in cspv_type.rows for kind CSPV_T_IMAGE2D. The 2D value
+// is zero, like CSPV_SDIM_2D, so a zeroed image type is an image2D.
+enum
+{
+	CSPV_IDIM_2D = 0,
+	CSPV_IDIM_3D = 1,
+};
 
 // Sampler dimensionality, stored in cspv_type.cols for kind CSPV_T_SAMPLER2D. The 2D
 // value is zero so every pre-existing construction site (and zeroed type) stays a plain
@@ -901,7 +918,7 @@ typedef enum cspv_decl_kind
 	CSPV_D_GLOBAL,  // global (Private) variable, possibly const, with optional init.
 	CSPV_D_INOUT,   // stage in/out variable.
 	CSPV_D_BLOCK,   // uniform or buffer block.
-	CSPV_D_OPAQUE,  // sampler2D/usampler2D/image2D uniform.
+	CSPV_D_OPAQUE,  // sampler2D/usampler2D/image2D/image3D uniform.
 	CSPV_D_SHARED,  // compute shared variable.
 	CSPV_D_FUNC,    // function definition (body AST is arena-retained).
 } cspv_decl_kind;
@@ -1016,7 +1033,7 @@ typedef struct cspv_ctx
 	cspv_type* t_sampler2darrayshadow;
 	CK_MAP(cspv_type*) type_names;  // interned name -> type
 	CK_MAP(cspv_type*) array_types; // (elem ptr, len) -> canonical array type
-	CK_MAP(cspv_type*) image_types; // format -> canonical image2D type
+	CK_MAP(cspv_type*) image_types; // (dim, format) -> canonical image type
 	int local_size[3];              // Compute workgroup size (0 = undeclared).
 
 	// SPIR-V module state.
@@ -2216,7 +2233,8 @@ static uint32_t cspv_type_id(cspv_ctx* ctx, cspv_type* type)
 		// Storage image: sampled = 2, with an explicit format.
 		bool is_uint = type->cols == 32 || type->cols == 33; // rgba8ui / r32ui
 		uint32_t sampled_tid = cspv_type_id(ctx, is_uint ? ctx->t_uint : ctx->t_float);
-		uint32_t w[8] = { id, sampled_tid, 1 /* 2D */, 0, 0, 0, 2 /* storage */, (uint32_t)type->cols };
+		uint32_t dim = type->rows == CSPV_IDIM_3D ? 2 /* 3D */ : 1 /* 2D */;
+		uint32_t w[8] = { id, sampled_tid, dim, 0, 0, 0, 2 /* storage */, (uint32_t)type->cols };
 		cspv_emit(&ctx->globals, CSpvOpTypeImage, w, 8);
 	} else if (type->kind == CSPV_T_SAMPLER2D) {
 		// Sampled type is float (sampler2D) or uint (usampler2D).
@@ -2528,6 +2546,8 @@ typedef struct cspv_keywords
 	const char* kw_rg32f;
 	const char* kw_rg16f;
 	const char* kw_r16f;
+	const char* kw_rg8;
+	const char* kw_r8;
 	const char* kw_inout;
 	const char* kw_highp;
 	const char* kw_mediump;
@@ -2586,6 +2606,8 @@ static void cspv_init_keywords(void)
 	g_cspv_kw.kw_rg32f = sintern("rg32f");
 	g_cspv_kw.kw_rg16f = sintern("rg16f");
 	g_cspv_kw.kw_r16f = sintern("r16f");
+	g_cspv_kw.kw_rg8 = sintern("rg8");
+	g_cspv_kw.kw_r8 = sintern("r8");
 	g_cspv_kw.kw_inout = sintern("inout");
 	g_cspv_kw.kw_highp = sintern("highp");
 	g_cspv_kw.kw_mediump = sintern("mediump");
@@ -3173,6 +3195,8 @@ static cspv_layout cspv_parse_layout(cspv_ctx* ctx)
 		else if (key == g_cspv_kw.kw_rg32f) layout.format = 6;
 		else if (key == g_cspv_kw.kw_rg16f) layout.format = 7;
 		else if (key == g_cspv_kw.kw_r16f) layout.format = 9;
+		else if (key == g_cspv_kw.kw_rg8) layout.format = 13;
+		else if (key == g_cspv_kw.kw_r8) layout.format = 15;
 		else cspv_errorf(ctx, ctx->tok.line, "unsupported layout qualifier '%s'", key);
 	} while (cspv_accept_punct(ctx, ','));
 	cspv_expect_punct(ctx, ')');
@@ -3236,7 +3260,7 @@ static const char* cspv_type_name(cspv_type* t)
 		}
 	case CSPV_T_ARRAY: return "array";
 	case CSPV_T_STRUCT: return t->name;
-	case CSPV_T_IMAGE2D: return "image2D";
+	case CSPV_T_IMAGE2D: return t->rows == CSPV_IDIM_3D ? "image3D" : "image2D";
 	case CSPV_T_MAT:
 		switch (t->cols) { case 2: return "mat2"; case 3: return "mat3"; default: return "mat4"; }
 	case CSPV_T_VEC:
@@ -4323,16 +4347,18 @@ static cspv_value cspv_gen_intrin(cspv_ctx* ctx, cspv_expr* e, cspv_intrin* in)
 	if (in->kind == CSPV_INTRIN_IMAGE) {
 		cspv_type* it = NULL;
 		uint32_t img = cspv_gen_rvalue(ctx, e->u.call.args[0], &it);
-		if (it->kind != CSPV_T_IMAGE2D) cspv_errorf(ctx, e->line, "'%s' requires an image2D", e->u.call.name);
+		if (it->kind != CSPV_T_IMAGE2D) cspv_errorf(ctx, e->line, "'%s' requires an image2D or image3D", e->u.call.name);
 		bool is_uint = it->cols == 32 || it->cols == 33;
 		cspv_type* texel_type = is_uint ? ctx->t_uvec[2] : ctx->t_vec[2];
+		// Coordinates and sizes: ivec2 for image2D, ivec3 for image3D.
+		cspv_type* coord_t = it->rows == CSPV_IDIM_3D ? ctx->t_ivec[1] : ctx->t_ivec[0];
 		if (in->op == 2) { // imageSize
 			ctx->needs_image_query = true;
 			uint32_t result = cspv_new_id(ctx);
-			cspv_emit3(&ctx->body, CSpvOpImageQuerySize, cspv_type_id(ctx, ctx->t_ivec[0]), result, img);
-			return cspv_rvalue(ctx->t_ivec[0], result);
+			cspv_emit3(&ctx->body, CSpvOpImageQuerySize, cspv_type_id(ctx, coord_t), result, img);
+			return cspv_rvalue(coord_t, result);
 		}
-		uint32_t coord = cspv_gen_rvalue_as(ctx, e->u.call.args[1], ctx->t_ivec[0]);
+		uint32_t coord = cspv_gen_rvalue_as(ctx, e->u.call.args[1], coord_t);
 		if (in->op == 0) { // imageLoad
 			uint32_t result = cspv_new_id(ctx);
 			cspv_emit4(&ctx->body, CSpvOpImageRead, cspv_type_id(ctx, texel_type), result, img, coord);
@@ -5771,16 +5797,18 @@ static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_typ
 {
 	if (type->kind == CSPV_T_IMAGE2D) {
 		if (layout->format < 0) cspv_errorf(ctx, line, "image '%s' requires a format layout qualifier (e.g. rgba8)", name);
-		if (layout->format == 6 || layout->format == 7 || layout->format == 9) ctx->needs_extended_formats = true;
-		// Resolve the formatless placeholder to the canonical per-format type.
-		cspv_type* found = map_get(ctx->image_types, (uint64_t)layout->format);
+		int f = layout->format;
+		if (f == 6 || f == 7 || f == 9 || f == 13 || f == 15) ctx->needs_extended_formats = true;
+		// Resolve the formatless placeholder to the canonical per-dim, per-format type.
+		uint64_t key = (uint64_t)type->rows << 32 | (uint32_t)f;
+		cspv_type* found = map_get(ctx->image_types, key);
 		if (!found) {
-			found = cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, layout->format, 0);
-			map_set(ctx->image_types, (uint64_t)layout->format, found);
+			found = cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, f, type->rows);
+			map_set(ctx->image_types, key, found);
 		}
 		type = found;
 	} else if (type->kind != CSPV_T_SAMPLER2D) {
-		cspv_errorf(ctx, line, "uniforms outside blocks must be opaque types (sampler2D, image2D); put '%s' in a uniform block", name);
+		cspv_errorf(ctx, line, "uniforms outside blocks must be opaque types (sampler2D, image2D, image3D); put '%s' in a uniform block", name);
 	}
 	if (layout->set < 0 || layout->binding < 0) {
 		cspv_errorf(ctx, line, "'%s' requires layout(set = N, binding = M)", name);
@@ -7849,6 +7877,10 @@ static void cspv_es_cs_validate(cspv_ctx* ctx)
 		if (d->kind == CSPV_D_SHARED) {
 			cspv_errorf(ctx, d->line, "compute shaders using 'shared' cannot run on GLES3 (line %d)", d->line);
 		}
+		// The capture pass records 2D texel targets only.
+		if (d->kind == CSPV_D_OPAQUE && d->type->kind == CSPV_T_IMAGE2D && d->type->rows == CSPV_IDIM_3D) {
+			cspv_errorf(ctx, d->line, "compute shaders using image3D '%s' cannot run on GLES3 (line %d)", d->name, d->line);
+		}
 		if (d->kind == CSPV_D_BLOCK && d->is_buffer) {
 			cspv_type* mt = d->num_members == 1 ? d->member_types[0] : NULL;
 			if (!mt || mt->kind != CSPV_T_ARRAY || mt->cols != -1) {
@@ -8182,7 +8214,7 @@ static void cspv_emit_glsl300(cspv_ctx* ctx)
 // storage buffers gain explicit padding fields so HLSL's tightly-packed
 // structured-buffer rules land every member on its std430 offset.
 
-// HLSL element type behind an image2D's SPIR-V format enum (cspv_type.cols).
+// HLSL element type behind an image's SPIR-V format enum (cspv_type.cols).
 static const char* cspv_hlsl_image_elem(int format)
 {
 	switch (format) {
@@ -8193,9 +8225,22 @@ static const char* cspv_hlsl_image_elem(int format)
 	case 6: return "float2";        // rg32f
 	case 7: return "float2";        // rg16f
 	case 9: return "float";         // r16f
+	case 13: return "unorm float2"; // rg8
+	case 15: return "unorm float";  // r8
 	case 32: return "uint4";        // rgba8ui
 	case 33: return "uint";         // r32ui
 	default: return "float4";
+	}
+}
+
+// Components an image of a SPIR-V format holds. HLSL images of fewer than four read and write
+// that many, where GLSL's imageLoad/imageStore always take a 4-component texel.
+static int cspv_image_components(int format)
+{
+	switch (format) {
+	case 3: case 9: case 15: case 33: return 1; // r32f, r16f, r8, r32ui
+	case 6: case 7: case 13: return 2;          // rg32f, rg16f, rg8
+	default: return 4;
 	}
 }
 
@@ -8437,20 +8482,31 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 		}
 	}
 
-	// Image builtins.
-	if (!strcmp(name, "imageLoad")) {
+	// Image builtins. An image of fewer than four components loads as GLSL's 4-component texel,
+	// with 0 for the missing color components and 1 for alpha, and stores only its own.
+	if (!strcmp(name, "imageLoad") || !strcmp(name, "imageStore")) {
+		cspv_type* it = args[0]->rtype;
+		int n = it && it->kind == CSPV_T_IMAGE2D ? cspv_image_components(it->cols) : 4;
+		bool u = it && (it->cols == 32 || it->cols == 33);
+		bool load = !strcmp(name, "imageLoad");
+		if (load && n < 4) sappend(*out, u ? "uint4(" : "float4(");
 		cspv_tp_expr(g, args[0], 15);
 		spush(*out, '[');
 		cspv_tp_expr(g, args[1], 0);
 		spush(*out, ']');
-		return;
-	}
-	if (!strcmp(name, "imageStore")) {
-		cspv_tp_expr(g, args[0], 15);
-		spush(*out, '[');
-		cspv_tp_expr(g, args[1], 0);
-		sappend(*out, "] = ");
-		cspv_tp_expr(g, args[2], 2);
+		if (load) {
+			if (n == 1) sappend(*out, u ? ", 0u, 0u, 1u)" : ", 0.0, 0.0, 1.0)");
+			else if (n == 2) sappend(*out, u ? ", 0u, 1u)" : ", 0.0, 1.0)");
+			return;
+		}
+		sappend(*out, " = ");
+		if (n < 4) {
+			spush(*out, '(');
+			cspv_tp_expr(g, args[2], 0);
+			sappend(*out, n == 1 ? ").x" : ").xy");
+		} else {
+			cspv_tp_expr(g, args[2], 2);
+		}
 		return;
 	}
 	if (!strcmp(name, "imageSize")) {
@@ -8740,7 +8796,7 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 		if (d->kind == CSPV_D_FUNC) {
 			for (int p = 0; p < d->num_params; p++) {
 				if (d->params[p].type->kind == CSPV_T_IMAGE2D) {
-					cspv_errorf(ctx, d->line, "image2D function parameters are not supported in HLSL output");
+					cspv_errorf(ctx, d->line, "%s function parameters are not supported in HLSL output", cspv_type_name(d->params[p].type));
 				}
 			}
 			cspv_hlsl_validate_stmt(ctx, d->body);
@@ -8808,8 +8864,9 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 			cspv_decl* d = ctx->decls + i;
 			if (d->kind != CSPV_D_OPAQUE || d->type->kind != CSPV_T_IMAGE2D) continue;
 			const char* elem = cspv_hlsl_image_elem(d->type->cols);
+			bool dim3 = d->type->rows == CSPV_IDIM_3D;
 			char key[64];
-			snprintf(key, sizeof(key), "%s|%d", elem, d->readonly ? 1 : 0);
+			snprintf(key, sizeof(key), "%s|%d|%d", elem, d->readonly ? 1 : 0, dim3 ? 1 : 0);
 			const char* ikey = sintern(key);
 			bool dup = false;
 			for (int j = 0; j < (int)asize(seen); j++) {
@@ -8817,8 +8874,13 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 			}
 			if (dup) continue;
 			apush(seen, ikey);
-			sfmt_append(ctx->tp_out, "int2 cf_imgsize(%sTexture2D<%s> t) { uint w, h; t.GetDimensions(w, h); return int2(w, h); }\n",
-				d->readonly ? "" : "RW", elem);
+			if (dim3) {
+				sfmt_append(ctx->tp_out, "int3 cf_imgsize(%sTexture3D<%s> t) { uint w, h, d; t.GetDimensions(w, h, d); return int3(w, h, d); }\n",
+					d->readonly ? "" : "RW", elem);
+			} else {
+				sfmt_append(ctx->tp_out, "int2 cf_imgsize(%sTexture2D<%s> t) { uint w, h; t.GetDimensions(w, h); return int2(w, h); }\n",
+					d->readonly ? "" : "RW", elem);
+			}
 		}
 		afree(seen);
 	}
@@ -8912,8 +8974,8 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 					cspv_hlsl_sampler_smp(d->type), d->name, d->binding, d->set);
 			} else {
 				const char* elem = cspv_hlsl_image_elem(d->type->cols);
-				sfmt_append(ctx->tp_out, "%sTexture2D<%s> %s : register(%c%d, space%d);\n",
-					d->readonly ? "" : "RW", elem, d->name,
+				sfmt_append(ctx->tp_out, "%sTexture%s<%s> %s : register(%c%d, space%d);\n",
+					d->readonly ? "" : "RW", d->type->rows == CSPV_IDIM_3D ? "3D" : "2D", elem, d->name,
 					d->readonly ? 't' : 'u', d->binding, d->set);
 			}
 			break;
@@ -9036,10 +9098,14 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 //              RO buffers [[buffer(uniform_count + binding - ro_texture_count)]];
 //              RW buffers [[buffer(uniform_count + ro_buffer_count + binding - rw_texture_count)]]
 
-// MSL texture type behind an image2D's SPIR-V format enum.
-static const char* cspv_msl_image_type(int format, bool readonly)
+// MSL texture type behind an image type (dim and SPIR-V format enum).
+static const char* cspv_msl_image_type(const cspv_type* t, bool readonly)
 {
-	bool is_uint = format == 32 || format == 33; // rgba8ui, r32ui
+	bool is_uint = t->cols == 32 || t->cols == 33; // rgba8ui, r32ui
+	if (t->rows == CSPV_IDIM_3D) {
+		if (readonly) return is_uint ? "texture3d<uint, access::read>" : "texture3d<float, access::read>";
+		return is_uint ? "texture3d<uint, access::read_write>" : "texture3d<float, access::read_write>";
+	}
 	if (readonly) return is_uint ? "texture2d<uint, access::read>" : "texture2d<float, access::read>";
 	return is_uint ? "texture2d<uint, access::read_write>" : "texture2d<float, access::read_write>";
 }
@@ -9326,9 +9392,10 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 	}
 
 	// Image builtins.
+	bool image3d = argc >= 1 && args[0]->rtype && args[0]->rtype->kind == CSPV_T_IMAGE2D && args[0]->rtype->rows == CSPV_IDIM_3D;
 	if (!strcmp(name, "imageLoad")) {
 		cspv_tp_expr(g, args[0], 15);
-		sappend(*out, ".read(uint2(");
+		sappend(*out, image3d ? ".read(uint3(" : ".read(uint2(");
 		cspv_tp_expr(g, args[1], 2);
 		sappend(*out, "))");
 		return;
@@ -9337,18 +9404,24 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 		cspv_tp_expr(g, args[0], 15);
 		sappend(*out, ".write(");
 		cspv_tp_expr(g, args[2], 2);
-		sappend(*out, ", uint2(");
+		sappend(*out, image3d ? ", uint3(" : ", uint2(");
 		cspv_tp_expr(g, args[1], 2);
 		sappend(*out, "))");
 		return;
 	}
 	if (!strcmp(name, "imageSize")) {
 		spush(*out, '(');
-		sappend(*out, "int2(");
+		sappend(*out, image3d ? "int3(" : "int2(");
 		cspv_tp_expr(g, args[0], 15);
 		sappend(*out, ".get_width(), ");
 		cspv_tp_expr(g, args[0], 15);
-		sappend(*out, ".get_height()))");
+		sappend(*out, ".get_height()");
+		if (image3d) {
+			sappend(*out, ", ");
+			cspv_tp_expr(g, args[0], 15);
+			sappend(*out, ".get_depth()");
+		}
+		sappend(*out, "))");
 		return;
 	}
 
@@ -9556,7 +9629,7 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 		if (d->kind == CSPV_D_FUNC) {
 			for (int p = 0; p < d->num_params; p++) {
 				if (d->params[p].type->kind == CSPV_T_IMAGE2D) {
-					cspv_errorf(ctx, d->line, "image2D function parameters are not supported in MSL output");
+					cspv_errorf(ctx, d->line, "%s function parameters are not supported in MSL output", cspv_type_name(d->params[p].type));
 				}
 			}
 			cspv_hlsl_validate_stmt(ctx, d->body);
@@ -9697,7 +9770,7 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 				sfmt_append(ctx->tp_out, "\t%s %s_tex;\n\tsampler %s_smp;\n",
 					cspv_msl_sampler_tex(d->type), d->name, d->name);
 			} else {
-				sfmt_append(ctx->tp_out, "\t%s %s;\n", cspv_msl_image_type(d->type->cols, d->readonly), d->name);
+				sfmt_append(ctx->tp_out, "\t%s %s;\n", cspv_msl_image_type(d->type, d->readonly), d->name);
 			}
 		} else if (d->kind == CSPV_D_SHARED) {
 			cspv_type* st = d->type->kind == CSPV_T_ARRAY ? d->type->elem : d->type;
@@ -9799,7 +9872,7 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 				sfmt_append(ctx->tp_out, ", %s %s_tex [[texture(%d)]], sampler %s_smp [[sampler(%d)]]",
 					cspv_msl_sampler_tex(d->type), d->name, idx, d->name, idx);
 			} else {
-				sfmt_append(ctx->tp_out, ", %s %s [[texture(%d)]]", cspv_msl_image_type(d->type->cols, d->readonly), d->name, idx);
+				sfmt_append(ctx->tp_out, ", %s %s [[texture(%d)]]", cspv_msl_image_type(d->type, d->readonly), d->name, idx);
 			}
 		}
 	}
@@ -10076,7 +10149,7 @@ static bool cspv_wg_shadow_dim(int sdim)
 	return sdim == CSPV_SDIM_2D_SHADOW || sdim == CSPV_SDIM_CUBE_SHADOW || sdim == CSPV_SDIM_2D_ARRAY_SHADOW;
 }
 
-// WGSL texel format behind an image2D's SPIR-V format enum (see cspv_parse_layout).
+// WGSL texel format behind an image's SPIR-V format enum (see cspv_parse_layout).
 static const char* cspv_wg_format(int format)
 {
 	switch (format) {
@@ -10087,6 +10160,8 @@ static const char* cspv_wg_format(int format)
 	case 6: return "rg32float";
 	case 7: return "rg16float";
 	case 9: return "r16float";
+	case 13: return "rg8unorm";
+	case 15: return "r8unorm";
 	case 32: return "rgba8uint";
 	case 33: return "r32uint";
 	default: return "rgba8unorm";
@@ -11327,7 +11402,7 @@ static void cspv_wg_user_call(cspv_wg* g, cspv_expr* e, cspv_decl* f)
 			if (a->kind != CSPV_E_REF) cspv_errorf(ctx, e->line, "sampler arguments must name a sampler in WGSL output");
 			sfmt_append(ctx->tp_out, "%s, %s", cspv_wg_id(g, a->u.name), cspv_wg_sampler_name(a->u.name));
 		} else if (p->type->kind == CSPV_T_IMAGE2D) {
-			cspv_errorf(ctx, e->line, "image2D function parameters are not supported in WGSL output");
+			cspv_errorf(ctx, e->line, "%s function parameters are not supported in WGSL output", cspv_type_name(p->type));
 		} else if (p->qual) {
 			int t = cspv_wg_hoist_temp(g, a);
 			bool is_ptr = false;
@@ -11419,7 +11494,8 @@ static void cspv_wg_call(cspv_wg* g, cspv_expr* e)
 			cspv_wg_expr(g, args[2], 0);
 			spush(*out, ')');
 		} else {
-			sfmt_append(*out, "vec2i(textureDimensions(%s))", img);
+			bool dim3 = args[0]->rtype && args[0]->rtype->kind == CSPV_T_IMAGE2D && args[0]->rtype->rows == CSPV_IDIM_3D;
+			sfmt_append(*out, "%s(textureDimensions(%s))", dim3 ? "vec3i" : "vec2i", img);
 		}
 		return;
 	}
@@ -12865,10 +12941,12 @@ static void cspv_wg_resources(cspv_wg* g)
 			cspv_decl* d = imgs[j];
 			cspv_wg_image* im = cspv_wg_find_image(g, d->name);
 			im->binding = 2 * n + j;
-			sfmt_append(*out, "@group(%d) @binding(%d) var %s: texture_storage_2d<%s, %s>;\n", set, im->binding,
-				cspv_wg_id(g, d->name), cspv_wg_format(d->type->cols), im->access);
+			bool dim3 = d->type->rows == CSPV_IDIM_3D;
+			sfmt_append(*out, "@group(%d) @binding(%d) var %s: texture_storage_%s<%s, %s>;\n", set, im->binding,
+				cspv_wg_id(g, d->name), dim3 ? "3d" : "2d", cspv_wg_format(d->type->cols), im->access);
 			cspv_wg_reflect(g, d->name, set, d->binding, im->binding, CSPV_WGSL_STORAGE_TEXTURE);
 			CSPV_WgslBinding* b = &alast(ctx->reflection.wgsl_bindings);
+			b->dim = dim3 ? CSPV_WGSL_DIM_3D : CSPV_WGSL_DIM_2D;
 			b->access = !strcmp(im->access, "read") ? CSPV_WGSL_ACCESS_READ : !strcmp(im->access, "write") ? CSPV_WGSL_ACCESS_WRITE : CSPV_WGSL_ACCESS_READ_WRITE;
 			b->image_format = d->type->cols;
 			b->format = cspv_wg_format(d->type->cols);
@@ -12908,9 +12986,12 @@ static void cspv_wg_resources(cspv_wg* g)
 				if (!im->split || im->load_order != order) continue;
 				im->load_binding = next++;
 				bool u = cspv_wg_format_uint(imgs[j]->type->cols);
-				sfmt_append(*out, "@group(%d) @binding(%d) var cspv_ld_%s: texture_2d<%s>;\n", set, im->load_binding, imgs[j]->name, u ? "u32" : "f32");
+				bool dim3 = imgs[j]->type->rows == CSPV_IDIM_3D;
+				sfmt_append(*out, "@group(%d) @binding(%d) var cspv_ld_%s: texture_%s<%s>;\n", set, im->load_binding, imgs[j]->name,
+					dim3 ? "3d" : "2d", u ? "u32" : "f32");
 				cspv_wg_reflect(g, imgs[j]->name, set, imgs[j]->binding, im->load_binding, CSPV_WGSL_SPLIT_LOAD_TEXTURE);
 				CSPV_WgslBinding* b = &alast(ctx->reflection.wgsl_bindings);
+				b->dim = dim3 ? CSPV_WGSL_DIM_3D : CSPV_WGSL_DIM_2D;
 				b->sample_type = u ? CSPV_WGSL_SAMPLE_UINT : CSPV_WGSL_SAMPLE_FLOAT;
 				b->image_format = imgs[j]->type->cols;
 				b->format = cspv_wg_format(imgs[j]->type->cols);
@@ -12979,7 +13060,7 @@ static void cspv_emit_wgsl(cspv_ctx* ctx)
 		}
 		if (d->kind == CSPV_D_FUNC) {
 			for (int p = 0; p < d->num_params; p++) {
-				if (d->params[p].type->kind == CSPV_T_IMAGE2D) cspv_errorf(ctx, d->line, "image2D function parameters are not supported in WGSL output");
+				if (d->params[p].type->kind == CSPV_T_IMAGE2D) cspv_errorf(ctx, d->line, "%s function parameters are not supported in WGSL output", cspv_type_name(d->params[p].type));
 			}
 		}
 		if (d->kind == CSPV_D_OPAQUE && d->type->kind == CSPV_T_IMAGE2D) {
@@ -13285,9 +13366,10 @@ static void cspv_init_types(cspv_ctx* ctx)
 	cspv_register_type(ctx, "mat2", ctx->t_mat[0]);
 	cspv_register_type(ctx, "mat3", ctx->t_mat[1]);
 	cspv_register_type(ctx, "mat4", ctx->t_mat[2]);
-	// Formatless placeholder; resolved to a per-format canonical type at the
+	// Formatless placeholders; resolved to a per-format canonical type at the
 	// uniform declaration (which carries the layout format qualifier).
-	cspv_register_type(ctx, "image2D", cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, -1, 0));
+	cspv_register_type(ctx, "image2D", cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, -1, CSPV_IDIM_2D));
+	cspv_register_type(ctx, "image3D", cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, -1, CSPV_IDIM_3D));
 }
 
 static void cspv_add_builtin_input(cspv_ctx* ctx, const char* name, cspv_type* type, int builtin)

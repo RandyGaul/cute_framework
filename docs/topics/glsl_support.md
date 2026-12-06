@@ -21,7 +21,7 @@ Vertex, fragment, and compute.
 - Structs (declaration, constructors, field access, nesting in arrays, use as function parameters/returns)
 - Sized arrays of any of the above, including `T[](...)` and `T[N](...)` constructors and `.length()`; both `vec2[8] v` and `vec2 v[8]` declarator forms
 - Sized arrays inside uniform/buffer blocks (`mat4 u_bones[6];`) with dynamic indexing -- the skinning-palette case. Elements are restricted to `vec4`/`ivec4`/`uvec4`/`mat4`, the set where std140, std430, HLSL cbuffer, and MSL strides all coincide; widen a `float[]` to a `vec4[]` and index components
-- Opaque types: `sampler2D`, `usampler2D`, `samplerCube`, `sampler3D`, `sampler2DArray`, `sampler2DShadow`, `samplerCubeShadow`, `sampler2DArrayShadow` (comparison fetches are level-zero on every backend), formatted `image2D` (formats: `rgba32f`, `rgba16f`, `rg32f`, `rg16f`, `r32f`, `r16f`, `rgba8`, `rgba8ui`, `r32ui`)
+- Opaque types: `sampler2D`, `usampler2D`, `samplerCube`, `sampler3D`, `sampler2DArray`, `sampler2DShadow`, `samplerCubeShadow`, `sampler2DArrayShadow` (comparison fetches are level-zero on every backend), formatted `image2D` and `image3D` storage images (formats: `rgba32f`, `rgba16f`, `rg32f`, `rg16f`, `r32f`, `r16f`, `rgba8`, `rg8`, `r8`, `rgba8ui`, `r32ui`; `image3D` takes `ivec3` coordinates and `imageSize` returns `ivec3`; the GLSL ES 3.00 compute path supports `image2D` only)
 - Precision qualifiers (`highp`/`mediump`/`lowp`) are accepted and ignored
 
 ### Declarations
