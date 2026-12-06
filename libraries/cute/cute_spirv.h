@@ -3,7 +3,7 @@
 		Licensing information can be found at the end of the file.
 	------------------------------------------------------------------------------
 
-	cute_spirv.h - v1.13
+	cute_spirv.h - v1.14
 
 	To create implementation (the function definitions)
 		#define CUTE_SPIRV_IMPLEMENTATION
@@ -152,6 +152,13 @@
 		                  as unsigned), and uimage2D for the unsigned integer formats
 		                  (iimage2D errors: there are no signed ones). HLSL buffer
 		                  _len() helpers no longer clash with a buffer named c or s.
+		1.14 (12/06/2026) Atomic results used in expressions on HLSL and MSL: such an
+		                  atomic runs just before its statement into a temporary
+		                  (HLSL's Interlocked* return the original value through an
+		                  out parameter); where moving it could change what the
+		                  statement does, it is a compile error. MSL atomicCompSwap
+		                  (a retry loop over the weak compare-exchange) and atomic
+		                  destinations cast by their own type, not the operand's.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -1118,6 +1125,10 @@ typedef struct cspv_ctx
 	// Scratch shadow-name list for the ES validation walk -- on the context for the
 	// same longjmp-cannot-leak reason as tp_out.
 	CK_DYNA const char** es_shadows;
+	// Scratch for the HLSL/MSL walk over a statement's atomics (cspv_tp_hoists), on the
+	// context for the same reason.
+	CK_DYNA const char** tp_reads;
+	CK_DYNA cspv_expr** tp_atomics;
 	// WGSL printer state while cspv_emit_wgsl runs (its arrays are freed by cleanup too).
 	struct cspv_wg* wg;
 } cspv_ctx;
@@ -6566,6 +6577,10 @@ typedef struct cspv_tp
 	// prints as a capture gated on u_cspv_site.
 	bool es_cs;
 	CK_DYNA cspv_stmt** cs_sites;
+	// HLSL/MSL: atomics computed ahead of their statements, each into cf_at<id>.
+	CK_DYNA cspv_expr** hoisted;
+	CK_DYNA int* hoisted_ids;
+	int hoist_count;
 } cspv_tp;
 
 // HLSL spellings of the CF-GLSL types (samplers/images are declared specially
@@ -6758,6 +6773,7 @@ static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec);
 static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s);
 static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e);
 static void cspv_msl_call(cspv_tp* g, cspv_expr* e);
+static void cspv_hlsl_atomic_hoist(cspv_tp* g, cspv_expr* e, int t);
 
 // Print `e` converted to `want`'s element kind where ES requires an explicit
 // conversion. Integer literals convert in place (1 -> 1.0 / 1u); everything
@@ -7271,6 +7287,12 @@ static void cspv_es_cs_emit_site(cspv_tp* g, cspv_stmt* s, int k)
 
 static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec)
 {
+	for (int i = 0; e->kind == CSPV_E_CALL && i < (int)asize(g->hoisted); i++) {
+		if (g->hoisted[i] == e) {
+			sfmt_append(g->ctx->tp_out, "cf_at%d", g->hoisted_ids[i]);
+			return;
+		}
+	}
 	switch (e->kind) {
 	case CSPV_E_FLOAT_LIT: cspv_tp_float_lit(g, e->u.fval); break;
 	case CSPV_E_INT_LIT: sfmt_append(g->ctx->tp_out, "%d", (int32_t)e->u.ival); break;
@@ -7559,6 +7581,234 @@ static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec)
 	}
 }
 
+//--------------------------------------------------------------------------------------------------
+// HLSL and MSL: atomics whose results are used. HLSL's Interlocked* functions hand back the
+// original value through an out parameter, so such an atomic runs as a statement of its own
+// ahead of the statement that uses it, into a temporary cf_at<n>. MSL output does the same,
+// which also fixes the order of several atomics where C++ leaves it unspecified. An atomic
+// moves ahead only past what it cannot affect or observe: nothing of its statement evaluated
+// before it may have a side effect or read its destination variable, and it must be evaluated
+// unconditionally (not in an operand of &&, || or ?:).
+
+// A call of an atomic* intrinsic (no user function of the name hides it).
+static bool cspv_tp_is_atomic(cspv_ctx* ctx, cspv_expr* e)
+{
+	if (e->kind != CSPV_E_CALL || e->u.call.array_size != -1) return false;
+	if (map_get(ctx->functions, (uint64_t)(uintptr_t)e->u.call.name)) return false;
+	cspv_intrin* in = map_get_ptr(g_cspv_intrins, (uint64_t)(uintptr_t)e->u.call.name);
+	return in && in->kind == CSPV_INTRIN_ATOMIC;
+}
+
+// The variable an lvalue path starts from, or NULL.
+static const char* cspv_tp_root(cspv_expr* e)
+{
+	for (;;) {
+		if (e->kind == CSPV_E_INDEX) e = e->u.index.base;
+		else if (e->kind == CSPV_E_MEMBER || e->kind == CSPV_E_LENGTH) e = e->u.member.base;
+		else break;
+	}
+	return e->kind == CSPV_E_REF ? e->u.name : NULL;
+}
+
+// A walk over one statement-level expression in evaluation order (the SPIR-V codegen's: left
+// operand first, an assignment's destination before its value). ctx->tp_reads holds the names
+// read so far and ctx->tp_atomics the atomics to compute ahead, in order.
+typedef struct cspv_tp_awalk
+{
+	cspv_ctx* ctx;
+	bool check;      // Validation: reject an atomic that cannot move ahead.
+	bool effects;    // A side effect so far, other than an atomic moved ahead.
+	int conditional; // Depth inside operands that may not be evaluated.
+} cspv_tp_awalk;
+
+static void cspv_tp_awalk_expr(cspv_tp_awalk* w, cspv_expr* e);
+
+// An assignment's destination: its subscripts are evaluated, the variable itself not read.
+static void cspv_tp_awalk_lvalue(cspv_tp_awalk* w, cspv_expr* e)
+{
+	if (e->kind == CSPV_E_INDEX) {
+		cspv_tp_awalk_lvalue(w, e->u.index.base);
+		cspv_tp_awalk_expr(w, e->u.index.index);
+	} else if (e->kind == CSPV_E_MEMBER) {
+		cspv_tp_awalk_lvalue(w, e->u.member.base);
+	} else if (e->kind != CSPV_E_REF) {
+		cspv_tp_awalk_expr(w, e);
+	}
+}
+
+static void cspv_tp_awalk_atomic(cspv_tp_awalk* w, cspv_expr* e)
+{
+	cspv_ctx* ctx = w->ctx;
+	const char* name = e->u.call.name;
+	CK_DYNA cspv_expr** args = e->u.call.args;
+	if (w->check) {
+		const char* root = cspv_tp_root(args[0]);
+		if (w->conditional) {
+			cspv_errorf(ctx, e->line, "the result of '%s' in an operand of &&, || or ?: is not supported in HLSL/MSL output, which compute it ahead of the statement; use an if", name);
+		}
+		if (w->effects) {
+			cspv_errorf(ctx, e->line, "the result of '%s' after an assignment, increment or function call in the same statement is not supported in HLSL/MSL output, which compute it ahead of the statement; split the statement", name);
+		}
+		for (int i = 0; root && i < (int)asize(ctx->tp_reads); i++) {
+			if (ctx->tp_reads[i] == root) {
+				cspv_errorf(ctx, e->line, "the result of '%s' after a read of '%s' in the same statement is not supported in HLSL/MSL output, which compute it ahead of the statement; split the statement", name, root);
+			}
+		}
+	}
+	// The arguments are evaluated ahead with the atomic: their reads leave the statement.
+	int reads = (int)asize(ctx->tp_reads);
+	bool effects = w->effects;
+	cspv_tp_awalk_lvalue(w, args[0]);
+	for (int i = 1; i < (int)asize(args); i++) cspv_tp_awalk_expr(w, args[i]);
+	if (w->check && w->effects != effects) {
+		cspv_errorf(ctx, e->line, "side effects in the arguments of '%s' are not supported in HLSL/MSL output when its result is used", name);
+	}
+	while ((int)asize(ctx->tp_reads) > reads) (void)apop(ctx->tp_reads);
+	apush(ctx->tp_atomics, e);
+}
+
+static void cspv_tp_awalk_expr(cspv_tp_awalk* w, cspv_expr* e)
+{
+	cspv_ctx* ctx = w->ctx;
+	switch (e->kind) {
+	case CSPV_E_REF:
+		apush(ctx->tp_reads, e->u.name);
+		break;
+	case CSPV_E_MEMBER: case CSPV_E_LENGTH:
+		cspv_tp_awalk_expr(w, e->u.member.base);
+		break;
+	case CSPV_E_INDEX:
+		cspv_tp_awalk_expr(w, e->u.index.base);
+		cspv_tp_awalk_expr(w, e->u.index.index);
+		break;
+	case CSPV_E_UNARY:
+		cspv_tp_awalk_expr(w, e->u.un.e);
+		if (e->u.un.op == CSPV_P_INC || e->u.un.op == CSPV_P_DEC) w->effects = true;
+		break;
+	case CSPV_E_BINARY: {
+		int op = e->u.bin.op;
+		if (op == '=') {
+			cspv_tp_awalk_lvalue(w, e->u.bin.l);
+			cspv_tp_awalk_expr(w, e->u.bin.r);
+			w->effects = true;
+		} else if (cspv_tp_is_assign_op(op)) {
+			cspv_tp_awalk_expr(w, e->u.bin.l);
+			cspv_tp_awalk_expr(w, e->u.bin.r);
+			w->effects = true;
+		} else if (op == CSPV_P_AND || op == CSPV_P_OR) {
+			cspv_tp_awalk_expr(w, e->u.bin.l);
+			w->conditional++;
+			cspv_tp_awalk_expr(w, e->u.bin.r);
+			w->conditional--;
+		} else {
+			cspv_tp_awalk_expr(w, e->u.bin.l);
+			cspv_tp_awalk_expr(w, e->u.bin.r);
+		}
+		break;
+	}
+	case CSPV_E_COND:
+		cspv_tp_awalk_expr(w, e->u.cond.c);
+		w->conditional++;
+		cspv_tp_awalk_expr(w, e->u.cond.a);
+		cspv_tp_awalk_expr(w, e->u.cond.b);
+		w->conditional--;
+		break;
+	case CSPV_E_CALL:
+		if (cspv_tp_is_atomic(ctx, e)) {
+			cspv_tp_awalk_atomic(w, e);
+			break;
+		}
+		for (int i = 0; i < (int)asize(e->u.call.args); i++) cspv_tp_awalk_expr(w, e->u.call.args[i]);
+		// A user function may write anything (out parameters included).
+		if (e->u.call.array_size == -1 && !cspv_lookup_type(ctx, e->u.call.name) &&
+		    map_get(ctx->functions, (uint64_t)(uintptr_t)e->u.call.name)) {
+			w->effects = true;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+// Collects into ctx->tp_atomics the atomics of statement-level expression `e` whose results are
+// used, in the order they run ahead; returns their count. `stmt`: e is an expression statement,
+// which may itself be an atomic call whose result goes unused. With `check`, rejects an atomic
+// that cannot move ahead of its statement.
+static int cspv_tp_hoists(cspv_ctx* ctx, cspv_expr* e, bool stmt, bool check)
+{
+	cspv_tp_awalk w;
+	memset(&w, 0, sizeof(w));
+	w.ctx = ctx;
+	w.check = check;
+	aclear(ctx->tp_reads);
+	aclear(ctx->tp_atomics);
+	if (stmt && cspv_tp_is_atomic(ctx, e)) {
+		cspv_tp_awalk_lvalue(&w, e->u.call.args[0]);
+		for (int i = 1; i < (int)asize(e->u.call.args); i++) cspv_tp_awalk_expr(&w, e->u.call.args[i]);
+	} else {
+		cspv_tp_awalk_expr(&w, e);
+	}
+	return (int)asize(ctx->tp_atomics);
+}
+
+// The atomics of a declaration (each declarator's initializer) or expression statement.
+static int cspv_tp_stmt_hoists(cspv_ctx* ctx, cspv_stmt* s)
+{
+	if (s->kind == CSPV_S_EXPR) return cspv_tp_hoists(ctx, s->u.expr, true, false);
+	int n = 0;
+	for (cspv_stmt* d = s; s->kind == CSPV_S_DECL && d; d = d->u.decl.next_decl) {
+		if (d->u.decl.init) n += cspv_tp_hoists(ctx, d->u.decl.init, false, false);
+	}
+	return n;
+}
+
+// Prints the atomics cspv_tp_hoists just collected, each computed into its temporary.
+static void cspv_tp_print_hoists(cspv_tp* g)
+{
+	cspv_ctx* ctx = g->ctx;
+	for (int i = 0; i < (int)asize(ctx->tp_atomics); i++) {
+		cspv_expr* a = ctx->tp_atomics[i];
+		int t = g->hoist_count++;
+		cspv_tp_indent(g);
+		if (g->hlsl) {
+			cspv_hlsl_atomic_hoist(g, a, t);
+		} else {
+			sfmt_append(ctx->tp_out, "%s cf_at%d = ", cspv_hlsl_type_name(a->rtype), t);
+			cspv_msl_call(g, a);
+			sappend(ctx->tp_out, ";\n");
+		}
+		apush(g->hoisted, a);
+		apush(g->hoisted_ids, t);
+	}
+}
+
+// A loop body led by its condition, for a condition with atomics: they run, and the condition
+// is tested, at the top of every iteration, which is also where `continue` comes back to.
+static void cspv_tp_cond_body(cspv_tp* g, cspv_expr* cond, cspv_stmt* body)
+{
+	cspv_tp_indent(g);
+	sappend(g->ctx->tp_out, "{\n");
+	g->indent++;
+	cspv_tp_push_shadows(g);
+	cspv_tp_hoists(g->ctx, cond, false, false);
+	cspv_tp_print_hoists(g);
+	cspv_tp_indent(g);
+	sappend(g->ctx->tp_out, "if (!(");
+	cspv_tp_expr(g, cond, 0);
+	sappend(g->ctx->tp_out, "))\n");
+	cspv_tp_indent(g);
+	sappend(g->ctx->tp_out, "\tbreak;\n");
+	if (body->kind == CSPV_S_BLOCK) {
+		for (int i = 0; i < (int)asize(body->u.block); i++) cspv_tp_stmt(g, body->u.block[i]);
+	} else {
+		cspv_tp_stmt(g, body);
+	}
+	cspv_tp_pop_shadows(g);
+	g->indent--;
+	cspv_tp_indent(g);
+	sappend(g->ctx->tp_out, "}\n");
+}
+
 // A declaration initializer. HLSL only allows array "constructors" as brace
 // initializers in declaration position, so print them that way there.
 static void cspv_tp_init(cspv_tp* g, cspv_expr* init)
@@ -7625,7 +7875,10 @@ static void cspv_tp_if(cspv_tp* g, cspv_stmt* s)
 	cspv_tp_block(g, s->u.if_s.then_s);
 	if (s->u.if_s.else_s) {
 		cspv_tp_indent(g);
-		if (s->u.if_s.else_s->kind == CSPV_S_IF) {
+		// An else-if whose condition computes atomics first nests in a block.
+		cspv_stmt* el = s->u.if_s.else_s;
+		bool nest = el->kind == CSPV_S_IF && (g->hlsl || g->msl) && cspv_tp_hoists(g->ctx, el->u.if_s.cond, false, false);
+		if (el->kind == CSPV_S_IF && !nest) {
 			sappend(g->ctx->tp_out, "else ");
 			cspv_tp_if(g, s->u.if_s.else_s);
 		} else {
@@ -7643,6 +7896,22 @@ static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s)
 		break;
 
 	case CSPV_S_DECL:
+		if ((g->hlsl || g->msl) && cspv_tp_stmt_hoists(g->ctx, s)) {
+			// Each declarator on its own, after the atomics of its initializer, which may
+			// use the ones before it.
+			for (cspv_stmt* n = s; n; n = n->u.decl.next_decl) {
+				if (n->u.decl.init && cspv_tp_hoists(g->ctx, n->u.decl.init, false, false)) cspv_tp_print_hoists(g);
+				cspv_tp_indent(g);
+				cspv_tp_var(g, n->u.decl.type, n->u.decl.name);
+				apush(g->shadows, n->u.decl.name);
+				if (n->u.decl.init) {
+					sappend(g->ctx->tp_out, " = ");
+					cspv_tp_init(g, n->u.decl.init);
+				}
+				sappend(g->ctx->tp_out, ";\n");
+			}
+			break;
+		}
 		cspv_tp_indent(g);
 		cspv_tp_decl_inline(g, s);
 		sappend(g->ctx->tp_out, ";\n");
@@ -7655,34 +7924,59 @@ static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s)
 				return;
 			}
 		}
+		if ((g->hlsl || g->msl) && cspv_tp_hoists(g->ctx, s->u.expr, true, false)) cspv_tp_print_hoists(g);
 		cspv_tp_indent(g);
 		cspv_tp_expr(g, s->u.expr, 0);
 		sappend(g->ctx->tp_out, ";\n");
 		break;
 
 	case CSPV_S_IF:
+		if ((g->hlsl || g->msl) && cspv_tp_hoists(g->ctx, s->u.if_s.cond, false, false)) cspv_tp_print_hoists(g);
 		cspv_tp_indent(g);
 		cspv_tp_if(g, s);
 		break;
 
-	case CSPV_S_FOR:
+	case CSPV_S_FOR: {
+		// An initializer with atomics runs as a statement ahead of the loop, in a block that
+		// keeps its declarations the loop's own; a condition with atomics moves into the body.
+		bool hoist_init = (g->hlsl || g->msl) && s->u.for_s.init && cspv_tp_stmt_hoists(g->ctx, s->u.for_s.init);
+		bool hoist_cond = (g->hlsl || g->msl) && s->u.for_s.cond && cspv_tp_hoists(g->ctx, s->u.for_s.cond, false, false);
+		if (hoist_init) {
+			cspv_tp_indent(g);
+			sappend(g->ctx->tp_out, "{\n");
+			g->indent++;
+		}
 		cspv_tp_push_shadows(g); // Header declarations scope over the body.
+		if (hoist_init) cspv_tp_stmt(g, s->u.for_s.init);
 		cspv_tp_indent(g);
 		sappend(g->ctx->tp_out, "for (");
-		if (s->u.for_s.init) {
+		if (s->u.for_s.init && !hoist_init) {
 			if (s->u.for_s.init->kind == CSPV_S_DECL) cspv_tp_decl_inline(g, s->u.for_s.init);
 			else cspv_tp_expr(g, s->u.for_s.init->u.expr, 0);
 		}
 		sappend(g->ctx->tp_out, "; ");
-		if (s->u.for_s.cond) cspv_tp_expr(g, s->u.for_s.cond, 0);
+		if (s->u.for_s.cond && !hoist_cond) cspv_tp_expr(g, s->u.for_s.cond, 0);
 		sappend(g->ctx->tp_out, "; ");
 		if (s->u.for_s.iter) cspv_tp_expr(g, s->u.for_s.iter, 0);
 		sappend(g->ctx->tp_out, ")\n");
-		cspv_tp_block(g, s->u.for_s.body);
+		if (hoist_cond) cspv_tp_cond_body(g, s->u.for_s.cond, s->u.for_s.body);
+		else cspv_tp_block(g, s->u.for_s.body);
 		cspv_tp_pop_shadows(g);
+		if (hoist_init) {
+			g->indent--;
+			cspv_tp_indent(g);
+			sappend(g->ctx->tp_out, "}\n");
+		}
 		break;
+	}
 
 	case CSPV_S_WHILE:
+		if ((g->hlsl || g->msl) && cspv_tp_hoists(g->ctx, s->u.while_s.cond, false, false)) {
+			cspv_tp_indent(g);
+			sappend(g->ctx->tp_out, "while (true)\n");
+			cspv_tp_cond_body(g, s->u.while_s.cond, s->u.while_s.body);
+			break;
+		}
 		cspv_tp_indent(g);
 		sappend(g->ctx->tp_out, "while (");
 		cspv_tp_expr(g, s->u.while_s.cond, 0);
@@ -7705,6 +7999,7 @@ static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s)
 		// MSL have implicit conversions, so plain int labels are always fine.)
 		cspv_type* st = cspv_tp_rtype(g, s->u.switch_s.sel);
 		bool sel_uint = !g->hlsl && !g->msl && st && cspv_elem_type(st)->kind == CSPV_T_UINT;
+		if ((g->hlsl || g->msl) && cspv_tp_hoists(g->ctx, s->u.switch_s.sel, false, false)) cspv_tp_print_hoists(g);
 		cspv_tp_indent(g);
 		sappend(g->ctx->tp_out, "switch (");
 		cspv_tp_expr(g, s->u.switch_s.sel, 0);
@@ -7735,6 +8030,7 @@ static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s)
 	}
 
 	case CSPV_S_RETURN:
+		if ((g->hlsl || g->msl) && s->u.ret && cspv_tp_hoists(g->ctx, s->u.ret, false, false)) cspv_tp_print_hoists(g);
 		cspv_tp_indent(g);
 		if (s->u.ret) {
 			sappend(g->ctx->tp_out, "return ");
@@ -8499,6 +8795,8 @@ static void cspv_emit_glsl300(cspv_ctx* ctx)
 	afree(gg.rename_to);
 	afree(gg.shadows);
 	afree(gg.shadow_marks);
+	afree(gg.hoisted);
+	afree(gg.hoisted_ids);
 	afree(gg.es_ssbo_names);
 	afree(gg.es_ssbo_slots);
 	afree(gg.es_ssbo_elems);
@@ -8632,6 +8930,23 @@ static const char* cspv_msl_sampler_tex(const cspv_type* t)
 	case CSPV_SDIM_2D_ARRAY_SHADOW: return "depth2d_array<float>";
 	default: return t->elem && t->elem->kind == CSPV_T_UINT ? "texture2d<uint>" : "texture2d<float>";
 	}
+}
+
+// An atomic whose result is used, as the statement computing it into cf_at<t>: Interlocked*
+// return the original value through their last parameter.
+static void cspv_hlsl_atomic_hoist(cspv_tp* g, cspv_expr* e, int t)
+{
+	CK_SDYNA char** out = &g->ctx->tp_out;
+	const char* name = e->u.call.name;
+	CK_DYNA cspv_expr** args = e->u.call.args;
+	const char* fn = cspv_hlsl_atomic(name);
+	if (!fn) fn = !strcmp(name, "atomicExchange") ? "InterlockedExchange" : "InterlockedCompareExchange";
+	sfmt_append(*out, "%s cf_at%d; %s(", cspv_hlsl_type_name(e->rtype), t, fn);
+	for (int i = 0; i < (int)asize(args); i++) {
+		if (i) sappend(*out, ", ");
+		cspv_tp_expr(g, args[i], 2);
+	}
+	sfmt_append(*out, ", cf_at%d);\n", t);
 }
 
 static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
@@ -8842,7 +9157,8 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 	if (!strcmp(name, "groupMemoryBarrier") || !strcmp(name, "memoryBarrierShared")) { sappend(*out, "GroupMemoryBarrier()"); return; }
 	if (!strcmp(name, "memoryBarrier") || !strcmp(name, "memoryBarrierBuffer") || !strcmp(name, "memoryBarrierImage")) { sappend(*out, "DeviceMemoryBarrier()"); return; }
 
-	// Atomics (statement position only, enforced by validation).
+	// Atomics whose results go unused. (Those whose results are used are computed ahead of
+	// their statements by cspv_hlsl_atomic_hoist.)
 	const char* atomic = cspv_hlsl_atomic(name);
 	if (atomic) {
 		sfmt_append(*out, "%s(", atomic);
@@ -8967,10 +9283,6 @@ static void cspv_hlsl_validate_expr(cspv_ctx* ctx, cspv_expr* e, bool stmt_root)
 			// stmt_root here means "declaration initializer position".
 			cspv_errorf(ctx, e->line, "array constructors outside declaration initializers are not supported in HLSL output");
 		}
-		bool atomic = cspv_hlsl_atomic(name) || !strcmp(name, "atomicExchange") || !strcmp(name, "atomicCompSwap");
-		if (atomic && !stmt_root) {
-			cspv_errorf(ctx, e->line, "atomic results are not supported in HLSL output; call '%s' as a statement", name);
-		}
 	}
 	cspv_hlsl_validate_expr_children(ctx, e);
 }
@@ -8981,34 +9293,60 @@ static void cspv_hlsl_validate_stmt(cspv_ctx* ctx, cspv_stmt* s)
 	case CSPV_S_BLOCK: for (int i = 0; i < (int)asize(s->u.block); i++) cspv_hlsl_validate_stmt(ctx, s->u.block[i]); break;
 	case CSPV_S_DECL:
 		for (cspv_stmt* n = s; n; n = n->u.decl.next_decl) {
-			if (n->u.decl.init) cspv_hlsl_validate_expr(ctx, n->u.decl.init, true);
+			if (!n->u.decl.init) continue;
+			cspv_hlsl_validate_expr(ctx, n->u.decl.init, true);
+			cspv_tp_hoists(ctx, n->u.decl.init, false, true);
 		}
 		break;
-	case CSPV_S_EXPR: cspv_hlsl_validate_expr(ctx, s->u.expr, true); break;
+	case CSPV_S_EXPR:
+		cspv_hlsl_validate_expr(ctx, s->u.expr, true);
+		cspv_tp_hoists(ctx, s->u.expr, true, true);
+		break;
 	case CSPV_S_IF:
 		cspv_hlsl_validate_expr(ctx, s->u.if_s.cond, false);
+		cspv_tp_hoists(ctx, s->u.if_s.cond, false, true);
 		cspv_hlsl_validate_stmt(ctx, s->u.if_s.then_s);
 		if (s->u.if_s.else_s) cspv_hlsl_validate_stmt(ctx, s->u.if_s.else_s);
 		break;
 	case CSPV_S_FOR:
 		if (s->u.for_s.init) cspv_hlsl_validate_stmt(ctx, s->u.for_s.init);
-		if (s->u.for_s.cond) cspv_hlsl_validate_expr(ctx, s->u.for_s.cond, false);
-		if (s->u.for_s.iter) cspv_hlsl_validate_expr(ctx, s->u.for_s.iter, true);
+		if (s->u.for_s.cond) {
+			cspv_hlsl_validate_expr(ctx, s->u.for_s.cond, false);
+			cspv_tp_hoists(ctx, s->u.for_s.cond, false, true);
+		}
+		if (s->u.for_s.iter) {
+			cspv_hlsl_validate_expr(ctx, s->u.for_s.iter, true);
+			if (cspv_tp_hoists(ctx, s->u.for_s.iter, true, false)) {
+				cspv_errorf(ctx, s->u.for_s.iter->line, "the result of '%s' in a for loop's increment is not supported in HLSL/MSL output; use it in the loop body", ctx->tp_atomics[0]->u.call.name);
+			}
+		}
 		cspv_hlsl_validate_stmt(ctx, s->u.for_s.body);
 		break;
 	case CSPV_S_WHILE: case CSPV_S_DO:
 		cspv_hlsl_validate_expr(ctx, s->u.while_s.cond, false);
+		if (s->kind == CSPV_S_WHILE) {
+			cspv_tp_hoists(ctx, s->u.while_s.cond, false, true);
+		} else if (cspv_tp_hoists(ctx, s->u.while_s.cond, false, false)) {
+			// `continue` would skip atomics run at the end of the body.
+			cspv_errorf(ctx, s->u.while_s.cond->line, "the result of '%s' in a do-while condition is not supported in HLSL/MSL output; use a while loop", ctx->tp_atomics[0]->u.call.name);
+		}
 		cspv_hlsl_validate_stmt(ctx, s->u.while_s.body);
 		break;
 	case CSPV_S_SWITCH: {
 		cspv_hlsl_validate_expr(ctx, s->u.switch_s.sel, false);
+		cspv_tp_hoists(ctx, s->u.switch_s.sel, false, true);
 		cspv_switch_group* groups = s->u.switch_s.groups;
 		for (int i = 0; i < (int)asize(groups); i++) {
 			for (int j = 0; j < (int)asize(groups[i].stmts); j++) cspv_hlsl_validate_stmt(ctx, groups[i].stmts[j]);
 		}
 		break;
 	}
-	case CSPV_S_RETURN: if (s->u.ret) cspv_hlsl_validate_expr(ctx, s->u.ret, false); break;
+	case CSPV_S_RETURN:
+		if (s->u.ret) {
+			cspv_hlsl_validate_expr(ctx, s->u.ret, false);
+			cspv_tp_hoists(ctx, s->u.ret, false, true);
+		}
+		break;
 	default: break;
 	}
 }
@@ -9435,6 +9773,8 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 	afree(gg.rename_to);
 	afree(gg.shadows);
 	afree(gg.shadow_marks);
+	afree(gg.hoisted);
+	afree(gg.hoisted_ids);
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -9826,6 +10166,7 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 		else if (!strcmp(name, "atomicOr")) aop = "atomic_fetch_or_explicit";
 		else if (!strcmp(name, "atomicXor")) aop = "atomic_fetch_xor_explicit";
 		else if (!strcmp(name, "atomicExchange")) aop = "atomic_exchange_explicit";
+		else if (!strcmp(name, "atomicCompSwap")) aop = "cf_cas";
 		if (aop) {
 			cspv_expr* dest = args[0];
 			cspv_expr* root = dest;
@@ -9854,15 +10195,17 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 					if (comp >= 0) dest = dest->u.member.base;
 				}
 			}
-			cspv_type* vt = cspv_tp_rtype(g, args[1]);
-			bool is_int = vt && cspv_elem_type(vt)->kind == CSPV_T_INT;
+			bool is_int = e->rtype && e->rtype->kind == CSPV_T_INT;
 			sfmt_append(*out, "%s((%s atomic_%s*)&(", aop,
 				threadgroup_space ? "threadgroup" : "device", is_int ? "int" : "uint");
 			cspv_tp_expr(g, dest, 0);
-			if (comp >= 0) sfmt_append(*out, ") + %d, ", comp);
-			else sappend(*out, "), ");
-			cspv_tp_expr(g, args[1], 2);
-			sappend(*out, ", memory_order_relaxed)");
+			if (comp >= 0) sfmt_append(*out, ") + %d", comp);
+			else spush(*out, ')');
+			for (int i = 1; i < argc; i++) {
+				sappend(*out, ", ");
+				cspv_tp_expr(g, args[i], 2);
+			}
+			sappend(*out, strcmp(aop, "cf_cas") ? ", memory_order_relaxed)" : ")");
 			return;
 		}
 	}
@@ -10094,7 +10437,13 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 		// findLSB/findMSB: ctz and clz count 32 for no bit; a negative findMSB operand
 		// looks for its highest 0 bit, the highest 1 of its complement.
 		"template <typename T> T cf_lsb(T x) { return select(T(ctz(x)), ~T(0), x == T(0)); }\n"
-		"template <typename T> T cf_msb(T x) { return T(31) - T(clz(select(x, ~x, x < T(0)))); }\n");
+		"template <typename T> T cf_msb(T x) { return T(31) - T(clz(select(x, ~x, x < T(0)))); }\n"
+		// atomicCompSwap returns the original value: a weak compare-exchange retries while it
+		// fails spuriously, that is while the value it saw is still the compared one.
+		"uint cf_cas(device atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }\n"
+		"int cf_cas(device atomic_int* p, int c, int v) { int e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }\n"
+		"uint cf_cas(threadgroup atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }\n"
+		"int cf_cas(threadgroup atomic_int* p, int c, int v) { int e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }\n");
 
 	// ---- Program-scope declarations: user structs, uniform-block structs,
 	// const globals. Everything mutable lives inside cf_shader below. ----
@@ -10365,6 +10714,8 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 	afree(gg.rename_to);
 	afree(gg.shadows);
 	afree(gg.shadow_marks);
+	afree(gg.hoisted);
+	afree(gg.hoisted_ids);
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -13958,6 +14309,8 @@ static void cspv_cleanup(cspv_ctx* ctx)
 	afree(ctx->ast_stmts);
 	afree(ctx->types_with_fields);
 	afree(ctx->es_shadows);
+	afree(ctx->tp_reads);
+	afree(ctx->tp_atomics);
 	afree(ctx->names);
 	afree(ctx->decos);
 	afree(ctx->globals);

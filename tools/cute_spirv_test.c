@@ -3752,6 +3752,193 @@ static void test_hlsl_buffer_length_helpers(void)
 	cspv_free(&r);
 }
 
+//--------------------------------------------------------------------------------------------------
+// Atomic results used in expressions. HLSL's Interlocked* return the original value through an
+// out parameter, so HLSL (and MSL, to fix the order of several atomics) compute such an atomic
+// just before its statement into a temporary; where that could change what the statement
+// does, the shader is rejected.
+
+#define CS_ATOMIC_RESULTS \
+	"layout(local_size_x = 64) in;\n" \
+	"layout(std430, set = 1, binding = 0) buffer Count { uint count[]; };\n" \
+	"layout(std430, set = 1, binding = 1) buffer Items { uint items[]; };\n" \
+	"layout(std430, set = 1, binding = 2) buffer Pages { uint pages[]; };\n" \
+	"layout(std430, set = 1, binding = 3) buffer Totals { int totals[]; };\n" \
+	"shared uint next_slot;\n" \
+	"uint take(uint k) { return atomicAdd(count[k], 1u); }\n" \
+	"void main() {\n" \
+	"	uint i = gl_GlobalInvocationID.x;\n" \
+	"	if (gl_LocalInvocationIndex == 0u) next_slot = 0u;\n" \
+	"	barrier();\n" \
+	"	items[atomicAdd(count[0], 1u)] = i;\n" \
+	"	uint slot = atomicAdd(count[1], 2u), next = slot + atomicAdd(count[2], 1u);\n" \
+	"	if (i >= 256u) {\n" \
+	"	} else if (atomicCompSwap(pages[i % 16u], 0u, i + 1u) == 0u) {\n" \
+	"		items[atomicAdd(count[3], 1u)] = atomicExchange(pages[16], i) + take(4u);\n" \
+	"	}\n" \
+	"	while (atomicAdd(count[5], 1u) < 100u) {\n" \
+	"		if (i > 1000u) continue;\n" \
+	"		atomicAdd(count[6], 1u);\n" \
+	"	}\n" \
+	"	for (uint k = atomicAdd(next_slot, 1u); k < atomicMin(count[7], 8u); k++) {\n" \
+	"		totals[k] = atomicAdd(totals[64], -1);\n" \
+	"	}\n" \
+	"	switch (atomicMax(count[8], i)) { case 0u: count[9] = next; break; default: break; }\n" \
+	"	atomicAdd(count[atomicAdd(count[10], 1u) % 2u + 11u], 1u);\n" \
+	"	atomicCompSwap(count[13], 0u, 1u);\n" \
+	"	atomicMax(count[14], 5);\n" \
+	"}\n"
+
+static void test_atomic_results(void)
+{
+	// SPIR-V always had the results.
+	expect_ok(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+
+	// HLSL: each used result is computed just before its statement, in evaluation order; a
+	// declaration list splits so each initializer runs after the declarators before it, an
+	// else-if nests, and a loop condition moves to the top of the body, where `continue`
+	// comes back to. Atomics whose results go unused stay plain calls.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+		if (r.success) {
+			const char* h = r.hlsl;
+			CHECK(strstr(h, "uint take(uint k)\n{\n\tuint cf_at0; InterlockedAdd(count[k], 1u, cf_at0);\n\treturn cf_at0;\n}") != NULL);
+			CHECK(strstr(h, "\tuint cf_at1; InterlockedAdd(count[0], 1u, cf_at1);\n\titems[cf_at1] = i;\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at2; InterlockedAdd(count[1], 2u, cf_at2);\n\tuint slot = cf_at2;\n"
+			                "\tuint cf_at3; InterlockedAdd(count[2], 1u, cf_at3);\n\tuint next = slot + cf_at3;\n") != NULL);
+			CHECK(strstr(h, "\telse\n\t{\n\t\tuint cf_at4; InterlockedCompareExchange(pages[i % 16u], 0u, i + 1u, cf_at4);\n\t\tif (cf_at4 == 0u)\n") != NULL);
+			CHECK(strstr(h, "uint cf_at5; InterlockedAdd(count[3], 1u, cf_at5);\n\t\t\tuint cf_at6; InterlockedExchange(pages[16], i, cf_at6);\n\t\t\titems[cf_at5] = cf_at6 + take(4u);\n") != NULL);
+			CHECK(strstr(h, "\twhile (true)\n\t{\n\t\tuint cf_at7; InterlockedAdd(count[5], 1u, cf_at7);\n\t\tif (!(cf_at7 < 100u))\n\t\t\tbreak;\n") != NULL);
+			CHECK(strstr(h, "\t{\n\t\tuint cf_at8; InterlockedAdd(next_slot, 1u, cf_at8);\n\t\tuint k = cf_at8;\n\t\tfor (; ; k++)\n\t\t{\n"
+			                "\t\t\tuint cf_at9; InterlockedMin(count[7], 8u, cf_at9);\n\t\t\tif (!(k < cf_at9))\n\t\t\t\tbreak;\n") != NULL);
+			CHECK(strstr(h, "int cf_at10; InterlockedAdd(totals[64], -1, cf_at10);\n\t\t\ttotals[k] = cf_at10;\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at11; InterlockedMax(count[8], i, cf_at11);\n\tswitch (cf_at11)\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at12; InterlockedAdd(count[10], 1u, cf_at12);\n\tInterlockedAdd(count[cf_at12 % 2u + 11u], 1u);\n") != NULL);
+			CHECK(strstr(h, "\tInterlockedCompareStore(count[13], 0u, 1u);\n") != NULL);
+			CHECK(strstr(h, "\tInterlockedAdd(count[6], 1u);\n") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// MSL: the same temporaries; atomicCompSwap is cf_cas, a retry loop over the weak
+	// compare-exchange; the destination's pointer type is its own (count[14] stays atomic_uint
+	// with an int operand).
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+		if (r.success) {
+			const char* m = r.msl;
+			CHECK(strstr(m, "uint cf_cas(device atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }") != NULL);
+			CHECK(strstr(m, "int cf_cas(threadgroup atomic_int* p, int c, int v)") != NULL);
+			CHECK(strstr(m, "\t\tuint cf_at0 = atomic_fetch_add_explicit((device atomic_uint*)&(count[k]), 1u, memory_order_relaxed);\n\t\treturn cf_at0;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at1 = atomic_fetch_add_explicit((device atomic_uint*)&(count[0]), 1u, memory_order_relaxed);\n\t\titems[cf_at1] = i;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at4 = cf_cas((device atomic_uint*)&(pages[i % 16u]), 0u, i + 1u);") != NULL);
+			CHECK(strstr(m, "uint cf_at6 = atomic_exchange_explicit((device atomic_uint*)&(pages[16]), i, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "uint cf_at8 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&((*next_slot)), 1u, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "int cf_at10 = atomic_fetch_add_explicit((device atomic_int*)&(totals[64]), -1, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "\t\tcf_cas((device atomic_uint*)&(count[13]), 0u, 1u);\n") != NULL);
+			CHECK(strstr(m, "atomic_fetch_max_explicit((device atomic_uint*)&(count[14]), 5u, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "atomicCompSwap") == NULL);
+		}
+		cspv_free(&r);
+	}
+	// The prefix-scan shape test_compute compiles to SPIR-V, through HLSL and MSL too.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 256) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer data_buffer { uint data[]; };\n"
+			"shared uint total;\n"
+			"void main() {\n"
+			"	uint i = gl_LocalInvocationIndex;\n"
+			"	uint old = atomicMax(data[0], i);\n"
+			"	old += atomicMin(data[1], 4u) + atomicExchange(data[2], 7u);\n"
+			"	old += atomicCompSwap(data[3], 0u, 1u) + atomicAnd(data[4], 3u) + atomicOr(data[5], 1u) + atomicXor(data[6], 2u) + atomicAdd(total, 1u);\n"
+			"	data[i + 8u] = old;\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "InterlockedXor(data[6], 2u, cf_at") != NULL);
+			CHECK(strstr(r.hlsl, "InterlockedAdd(total, 1u, cf_at") != NULL);
+		}
+		cspv_free(&r);
+	}
+
+	// What cannot move ahead of its statement: an atomic that might not run, one after a side
+	// effect or after a read of its own variable, or with side effects in its arguments, and
+	// one in a do-while condition or a for increment (no place runs it at the right time).
+	static const struct { const char* body; const char* error; } s_refused[] = {
+		{ "y = x > 0u ? atomicAdd(c[0], 1u) : 0u;", "the result of 'atomicAdd' in an operand of &&, || or ?:" },
+		{ "if (x > 0u && atomicAdd(c[0], 1u) == 0u) y = 1u;", "the result of 'atomicAdd' in an operand of &&, || or ?:" },
+		{ "if (x > 0u || atomicExchange(c[0], 1u) == 0u) y = 1u;", "the result of 'atomicExchange' in an operand of &&, || or ?:" },
+		{ "y = x++ + atomicAdd(c[0], 1u);", "the result of 'atomicAdd' after an assignment, increment or function call in the same statement" },
+		{ "y = (x = 2u) + atomicAdd(c[0], 1u);", "after an assignment, increment or function call" },
+		{ "y = f(x) + atomicAdd(c[0], 1u);", "after an assignment, increment or function call" },
+		{ "y = c[1] + atomicAdd(c[0], 1u);", "the result of 'atomicAdd' after a read of 'c' in the same statement" },
+		{ "c[0] += atomicAdd(c[0], 1u);", "after a read of 'c'" },
+		{ "y = atomicAdd(c[x++], 1u);", "side effects in the arguments of 'atomicAdd' are not supported in HLSL/MSL output when its result is used" },
+		{ "do { y++; } while (atomicAdd(c[0], 1u) < 3u);", "the result of 'atomicAdd' in a do-while condition is not supported in HLSL/MSL output" },
+		{ "for (uint k = 0u; k < 3u; k += atomicAdd(c[0], 1u)) { y++; }", "the result of 'atomicAdd' in a for loop's increment is not supported in HLSL/MSL output" },
+	};
+	for (int i = 0; i < (int)(sizeof(s_refused) / sizeof(s_refused[0])); i++) {
+		char* src = sfmake(
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"uint f(uint v) { return v; }\n"
+			"void main() {\n"
+			"	uint x = 1u; uint y = 0u;\n"
+			"	%s\n"
+			"	d[0] = y;\n"
+			"}\n", s_refused[i].body);
+		// SPIR-V has the results in place; both transpilers refuse.
+		expect_ok(CSPV_STAGE_COMPUTE, src);
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_hlsl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE, src, s_refused[i].error, &o);
+		o.emit_hlsl = false;
+		o.emit_msl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE, src, s_refused[i].error, &o);
+		sfree(src);
+	}
+	// And what can: a read of another variable before it, anything after it, nested atomics,
+	// a write to its own variable's other element after it, and an assignment's destination.
+	static const char* s_accepted[] = {
+		"y = d[1] + atomicAdd(c[0], 1u);",
+		"y = atomicAdd(c[0], 1u) + c[1] + f(x);",
+		"y = atomicAdd(c[atomicAdd(d[0], 1u)], atomicAdd(d[1], 1u));",
+		"c[1] = atomicAdd(c[0], 1u);",
+		"for (uint k = 0u; k < 3u; atomicAdd(c[0], 1u)) { y++; }",
+	};
+	for (int i = 0; i < (int)(sizeof(s_accepted) / sizeof(s_accepted[0])); i++) {
+		char* src = sfmake(
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"uint f(uint v) { return v; }\n"
+			"void main() {\n"
+			"	uint x = 1u; uint y = 0u;\n"
+			"	%s\n"
+			"	d[0] = y;\n"
+			"}\n", s_accepted[i]);
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		cspv_free(&r);
+		sfree(src);
+	}
+	{
+		// Nested atomics run innermost first, each before the one using it.
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"void main() { d[2] = atomicAdd(c[atomicAdd(d[0], 1u)], atomicAdd(d[1], 1u)); }\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "\tuint cf_at0; InterlockedAdd(d[0], 1u, cf_at0);\n"
+			                     "\tuint cf_at1; InterlockedAdd(d[1], 1u, cf_at1);\n"
+			                     "\tuint cf_at2; InterlockedAdd(c[cf_at0], cf_at1, cf_at2);\n"
+			                     "\td[2] = cf_at2;\n") != NULL);
+		}
+		cspv_free(&r);
+	}
+}
+
 int main(void)
 {
 	detect_spirv_val();
@@ -3800,6 +3987,7 @@ int main(void)
 	TEST(test_layout_constant_expressions);
 	TEST(test_uimage2d);
 	TEST(test_hlsl_buffer_length_helpers);
+	TEST(test_atomic_results);
 
 	if (g_has_naga) {
 		printf("\nWGSL validated by naga:\n");
