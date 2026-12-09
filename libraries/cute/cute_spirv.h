@@ -161,7 +161,14 @@
 		                  destinations cast by their own type, not the operand's.
 		1.15 (12/08/2026) Matrix constructors from a matrix of another size (mat3(m4),
 		                  mat4(m3): the overlapping elements, the rest from the
-		                  identity) and mat2(vec4).
+		                  identity) and mat2(vec4). Images are declared as SDL_GPU
+		                  binds them: a readonly image is a sampled image in SPIR-V,
+		                  and MSL declares an image nothing loads from access::write
+		                  (imageLoad of a writeonly image and imageStore to a
+		                  readonly one are errors). Fixes: bitfieldExtract/Insert
+		                  with literal operands on HLSL and a field of 0 bits on
+		                  MSL, matrix * bool is an error again, and an MSL atomic
+		                  temporary no longer breaks a switch case.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -832,6 +839,7 @@ typedef struct cspv_type
 	struct cspv_type* elem; // CSPV_T_VEC/ARRAY: element type.
 	int cols;               // CSPV_T_VEC: components. CSPV_T_MAT: columns. CSPV_T_ARRAY: length.
 	int rows;               // CSPV_T_MAT: rows.
+	bool readonly;          // CSPV_T_IMAGE2D: a readonly image, a sampled image in SPIR-V.
 	// CSPV_T_STRUCT:
 	const char* name;
 	CK_DYNA const char** field_names;
@@ -969,6 +977,7 @@ typedef struct cspv_decl
 	int binding;
 	bool readonly;
 	bool writeonly;            // CSPV_D_OPAQUE images.
+	bool loaded;               // CSPV_D_OPAQUE images: an imageLoad of it anywhere.
 	bool is_buffer;
 	const char* instance_name; // NULL for anonymous blocks.
 	int num_members;
@@ -2268,11 +2277,19 @@ static uint32_t cspv_type_id(cspv_ctx* ctx, cspv_type* type)
 		uint32_t col = cspv_type_id(ctx, colv);
 		cspv_emit3(&ctx->globals, CSpvOpTypeMatrix, id, col, (uint32_t)type->cols);
 	} else if (type->kind == CSPV_T_IMAGE2D) {
-		// Storage image: sampled = 2, with an explicit format.
+		// Storage image: sampled = 2, with an explicit format. SDL_GPU binds a
+		// read-only storage texture as a sampled image
+		// (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE), as HLSL's Texture2D compiles, so a
+		// readonly image is one: sampled = 1, format Unknown, read by
+		// OpImageFetch.
 		bool is_uint = type->cols == 32 || type->cols == 33; // rgba8ui / r32ui
 		uint32_t sampled_tid = cspv_type_id(ctx, is_uint ? ctx->t_uint : ctx->t_float);
 		uint32_t dim = type->rows == CSPV_IDIM_3D ? 2 /* 3D */ : 1 /* 2D */;
 		uint32_t w[8] = { id, sampled_tid, dim, 0, 0, 0, 2 /* storage */, (uint32_t)type->cols };
+		if (type->readonly) {
+			w[6] = 1; // sampled
+			w[7] = 0; // Unknown
+		}
 		cspv_emit(&ctx->globals, CSpvOpTypeImage, w, 8);
 	} else if (type->kind == CSPV_T_SAMPLER2D) {
 		// Sampled type is float (sampler2D) or uint (usampler2D).
@@ -4444,20 +4461,42 @@ static cspv_value cspv_gen_intrin(cspv_ctx* ctx, cspv_expr* e, cspv_intrin* in)
 		cspv_type* it = NULL;
 		uint32_t img = cspv_gen_rvalue(ctx, e->u.call.args[0], &it);
 		if (it->kind != CSPV_T_IMAGE2D) cspv_errorf(ctx, e->line, "'%s' requires an image2D or image3D", e->u.call.name);
+		if (in->op != 2 && e->u.call.args[0]->kind == CSPV_E_REF) {
+			for (int i = 0; i < (int)asize(ctx->decls); i++) {
+				cspv_decl* d = ctx->decls + i;
+				if (d->kind != CSPV_D_OPAQUE || d->name != e->u.call.args[0]->u.name) continue;
+				if (in->op == 0 && d->writeonly) cspv_errorf(ctx, e->line, "'imageLoad' of writeonly image '%s'", d->name);
+				if (in->op == 1 && d->readonly) cspv_errorf(ctx, e->line, "'imageStore' to readonly image '%s'", d->name);
+				if (in->op == 0) d->loaded = true;
+			}
+		}
 		bool is_uint = it->cols == 32 || it->cols == 33;
 		cspv_type* texel_type = is_uint ? ctx->t_uvec[2] : ctx->t_vec[2];
 		// Coordinates and sizes: ivec2 for image2D, ivec3 for image3D.
 		cspv_type* coord_t = it->rows == CSPV_IDIM_3D ? ctx->t_ivec[1] : ctx->t_ivec[0];
+		// A readonly image is a sampled image (see cspv_type_id): sized and
+		// fetched at its one level of detail.
 		if (in->op == 2) { // imageSize
 			ctx->needs_image_query = true;
 			uint32_t result = cspv_new_id(ctx);
-			cspv_emit3(&ctx->body, CSpvOpImageQuerySize, cspv_type_id(ctx, coord_t), result, img);
+			if (it->readonly) {
+				uint32_t lod = cspv_const_scalar(ctx, ctx->t_int, 0);
+				cspv_emit4(&ctx->body, CSpvOpImageQuerySizeLod, cspv_type_id(ctx, coord_t), result, img, lod);
+			} else {
+				cspv_emit3(&ctx->body, CSpvOpImageQuerySize, cspv_type_id(ctx, coord_t), result, img);
+			}
 			return cspv_rvalue(coord_t, result);
 		}
 		uint32_t coord = cspv_gen_rvalue_as(ctx, e->u.call.args[1], coord_t);
 		if (in->op == 0) { // imageLoad
 			uint32_t result = cspv_new_id(ctx);
-			cspv_emit4(&ctx->body, CSpvOpImageRead, cspv_type_id(ctx, texel_type), result, img, coord);
+			if (it->readonly) {
+				uint32_t lod = cspv_const_scalar(ctx, ctx->t_int, 0);
+				uint32_t w[6] = { cspv_type_id(ctx, texel_type), result, img, coord, 0x2 /* Lod */, lod };
+				cspv_emit(&ctx->body, CSpvOpImageFetch, w, 6);
+			} else {
+				cspv_emit4(&ctx->body, CSpvOpImageRead, cspv_type_id(ctx, texel_type), result, img, coord);
+			}
 			return cspv_rvalue(texel_type, result);
 		}
 		uint32_t texel = cspv_gen_rvalue_as(ctx, e->u.call.args[2], texel_type); // imageStore
@@ -6064,12 +6103,14 @@ static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_typ
 		if (type->elem && type->elem->kind == CSPV_T_INT) {
 			cspv_errorf(ctx, line, "iimage2D '%s' needs a signed integer format, which this dialect does not have; use uimage2D with r32ui or rgba8ui", name);
 		}
-		if (f == 6 || f == 7 || f == 9 || f == 13 || f == 15) ctx->needs_extended_formats = true;
-		// Resolve the formatless placeholder to the canonical per-dim, per-format type.
-		uint64_t key = (uint64_t)type->rows << 32 | (uint32_t)f;
+		if (!readonly && (f == 6 || f == 7 || f == 9 || f == 13 || f == 15)) ctx->needs_extended_formats = true;
+		// Resolve the formatless placeholder to the canonical per-dim, per-format,
+		// per-access type.
+		uint64_t key = (uint64_t)(type->rows * 2 + readonly) << 32 | (uint32_t)f;
 		cspv_type* found = map_get(ctx->image_types, key);
 		if (!found) {
 			found = cspv_make_type(ctx, CSPV_T_IMAGE2D, NULL, f, type->rows);
+			found->readonly = readonly;
 			map_set(ctx->image_types, key, found);
 		}
 		type = found;
@@ -6084,7 +6125,6 @@ static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_typ
 	cspv_emit3(&ctx->globals, CSpvOpVariable, ptr_tid, var, CSpvStorageUniformConstant);
 	cspv_emit3(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationDescriptorSet, (uint32_t)layout->set);
 	cspv_emit3(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationBinding, (uint32_t)layout->binding);
-	if (readonly) cspv_emit2(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationNonWritable);
 	if (writeonly) cspv_emit2(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationNonReadable);
 	cspv_name_id(ctx, var, name);
 	cspv_add_symbol(ctx, name, CSPV_SYM_VAR, type, var, CSpvStorageUniformConstant, line);
@@ -9822,15 +9862,22 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 //              RO buffers [[buffer(uniform_count + binding - ro_texture_count)]];
 //              RW buffers [[buffer(uniform_count + ro_buffer_count + binding - rw_texture_count)]]
 
-// MSL texture type behind an image type (dim and SPIR-V format enum).
-static const char* cspv_msl_image_type(const cspv_type* t, bool readonly)
+// MSL texture type behind an image declaration (dim and SPIR-V format enum).
+// An image never loaded from is access::write, writeonly or not: Metal's
+// validation requires a texture bound to an access::read_write argument to
+// have been made for shader reads, which one only ever written is not.
+static const char* cspv_msl_image_type(const cspv_decl* d)
 {
+	const cspv_type* t = d->type;
 	bool is_uint = t->cols == 32 || t->cols == 33; // rgba8ui, r32ui
+	bool write = d->writeonly || !d->loaded;
 	if (t->rows == CSPV_IDIM_3D) {
-		if (readonly) return is_uint ? "texture3d<uint, access::read>" : "texture3d<float, access::read>";
+		if (d->readonly) return is_uint ? "texture3d<uint, access::read>" : "texture3d<float, access::read>";
+		if (write) return is_uint ? "texture3d<uint, access::write>" : "texture3d<float, access::write>";
 		return is_uint ? "texture3d<uint, access::read_write>" : "texture3d<float, access::read_write>";
 	}
-	if (readonly) return is_uint ? "texture2d<uint, access::read>" : "texture2d<float, access::read>";
+	if (d->readonly) return is_uint ? "texture2d<uint, access::read>" : "texture2d<float, access::read>";
+	if (write) return is_uint ? "texture2d<uint, access::write>" : "texture2d<float, access::write>";
 	return is_uint ? "texture2d<uint, access::read_write>" : "texture2d<float, access::read_write>";
 }
 
@@ -10571,7 +10618,7 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 				sfmt_append(ctx->tp_out, "\t%s %s_tex;\n\tsampler %s_smp;\n",
 					cspv_msl_sampler_tex(d->type), d->name, d->name);
 			} else {
-				sfmt_append(ctx->tp_out, "\t%s %s;\n", cspv_msl_image_type(d->type, d->readonly), d->name);
+				sfmt_append(ctx->tp_out, "\t%s %s;\n", cspv_msl_image_type(d), d->name);
 			}
 		} else if (d->kind == CSPV_D_SHARED) {
 			cspv_type* st = d->type->kind == CSPV_T_ARRAY ? d->type->elem : d->type;
@@ -10673,7 +10720,7 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 				sfmt_append(ctx->tp_out, ", %s %s_tex [[texture(%d)]], sampler %s_smp [[sampler(%d)]]",
 					cspv_msl_sampler_tex(d->type), d->name, idx, d->name, idx);
 			} else {
-				sfmt_append(ctx->tp_out, ", %s %s [[texture(%d)]]", cspv_msl_image_type(d->type, d->readonly), d->name, idx);
+				sfmt_append(ctx->tp_out, ", %s %s [[texture(%d)]]", cspv_msl_image_type(d), d->name, idx);
 			}
 		}
 	}

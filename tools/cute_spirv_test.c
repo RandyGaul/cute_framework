@@ -3081,6 +3081,19 @@ static bool spirv_has_storage_image(const uint32_t* words, size_t count, uint32_
 	return false;
 }
 
+// A readonly image: SDL_GPU binds it as a sampled image, so Sampled is 1 and the format Unknown.
+static bool spirv_has_readonly_image(const uint32_t* words, size_t count, uint32_t dim)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_TYPE_IMAGE && n == 9 && words[i + 3] == dim && words[i + 7] == 1 && words[i + 8] == 0) return true;
+		i += n;
+	}
+	return false;
+}
+
 static const CSPV_ReflectionResource* find_storage_image(const CSPV_Result* r, const char* name)
 {
 	for (int i = 0; i < (int)asize(r->reflection.storage_images); i++) {
@@ -3115,7 +3128,8 @@ static void test_storage_images(void)
 		CHECK_MSG(r.success, r.error_message);
 		if (r.success) {
 			CHECK(validate_spirv(r.spirv, r.word_count));
-			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 3));  // r32f
+			CHECK(spirv_has_readonly_image(r.spirv, r.word_count, SPV_DIM_3D));    // readonly r32f
+			CHECK(!spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 3));
 			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 15)); // r8
 			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 2));  // rgba16f
 			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 33)); // r32ui
@@ -3211,6 +3225,56 @@ static void test_storage_images(void)
 	}
 }
 
+static void test_storage_image_access(void)
+{
+	// Images are declared as SDL_GPU binds them. A readonly image is a sampled image in
+	// SPIR-V, fetched and sized at level 0; MSL declares an image nothing loads from
+	// access::write, writeonly or not, as Metal refuses a texture made without shader reads
+	// for a read_write argument.
+	const char* src =
+		"layout(local_size_x = 8, local_size_y = 8) in;\n"
+		"layout(set = 0, binding = 0, r32f) uniform readonly image2D u_src;\n"
+		"layout(set = 1, binding = 0, rgba8) uniform image2D u_out;\n"
+		"layout(set = 1, binding = 1, r32f) uniform image2D u_acc;\n"
+		"void main() {\n"
+		"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+		"	if (any(greaterThanEqual(p, imageSize(u_src)))) return;\n"
+		"	vec4 v = imageLoad(u_src, p);\n"
+		"	imageStore(u_out, p, v);\n"
+		"	imageStore(u_acc, p, imageLoad(u_acc, p) + v);\n"
+		"}\n";
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_readonly_image(r.spirv, r.word_count, SPV_DIM_2D));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 4)); // rgba8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 3)); // r32f, read and written
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		if (r.success) {
+			CHECK(strstr(r.msl, "texture2d<float, access::read> u_src;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::write> u_out;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::read_write> u_acc;") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 1) in;\n"
+		"layout(set = 1, binding = 0, r32f) uniform writeonly image2D img;\n"
+		"void main() { ivec2 p = ivec2(0); imageStore(img, p, imageLoad(img, p) + vec4(1.0)); }\n",
+		"'imageLoad' of writeonly image 'img'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 1) in;\n"
+		"layout(set = 0, binding = 0, r32f) uniform readonly image2D img;\n"
+		"void main() { imageStore(img, ivec2(0), vec4(1.0)); }\n",
+		"'imageStore' to readonly image 'img'");
+}
+
 static void test_storage_images_emitters(void)
 {
 	// HLSL: RWTexture3D/Texture3D with the 2D element types (r8 is unorm float, like rgba8's
@@ -3225,7 +3289,7 @@ static void test_storage_images_emitters(void)
 			CHECK(strstr(r.hlsl, "int3 cf_imgsize(RWTexture3D<unorm float> t) { uint w, h, d; t.GetDimensions(w, h, d); return int3(w, h, d); }") != NULL);
 			CHECK(strstr(r.hlsl, "int3 n = cf_imgsize(u_bricks);") != NULL);
 			CHECK(strstr(r.msl, "texture3d<float, access::read> u_density;") != NULL);
-			CHECK(strstr(r.msl, "texture3d<float, access::read_write> u_bricks;") != NULL);
+			CHECK(strstr(r.msl, "texture3d<float, access::write> u_bricks;") != NULL);
 			CHECK(strstr(r.msl, "texture3d<uint, access::read_write> u_counts;") != NULL);
 			CHECK(strstr(r.msl, "u_density.read(uint3(p))") != NULL);
 			CHECK(strstr(r.msl, ", uint3(p))") != NULL);
@@ -4077,6 +4141,7 @@ int main(void)
 	TEST(test_compute_es);
 	TEST(test_frag_depth);
 	TEST(test_storage_images);
+	TEST(test_storage_image_access);
 	TEST(test_storage_images_emitters);
 	TEST(test_bit_functions);
 	TEST(test_bit_function_literals);
