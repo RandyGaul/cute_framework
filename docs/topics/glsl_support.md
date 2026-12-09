@@ -17,7 +17,7 @@ Vertex, fragment, and compute.
 
 - Scalars: `bool`, `int`, `uint`, `float`
 - Vectors: `vec2/3/4`, `ivec2/3/4`, `uvec2/3/4`, `bvec2/3/4`
-- Square matrices: `mat2`, `mat3`, `mat4`
+- Square matrices: `mat2`, `mat3`, `mat4`, constructed from a scalar (diagonal), columns, components, or a matrix of another size (`mat3(m4)`, `mat4(m3)`: the overlapping elements, the rest from the identity)
 - Structs (declaration, constructors, field access, nesting in arrays, use as function parameters/returns)
 - Sized arrays of any of the above, including `T[](...)` and `T[N](...)` constructors and `.length()`; both `vec2[8] v` and `vec2 v[8]` declarator forms
 - Sized arrays inside uniform/buffer blocks (`mat4 u_bones[6];`) with dynamic indexing -- the skinning-palette case. Elements are restricted to `vec4`/`ivec4`/`uvec4`/`mat4`, the set where std140, std430, HLSL cbuffer, and MSL strides all coincide; widen a `float[]` to a `vec4[]` and index components

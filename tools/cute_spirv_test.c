@@ -3789,6 +3789,62 @@ static void test_hlsl_buffer_length_helpers(void)
 	"	atomicMax(count[14], 5);\n" \
 	"}\n"
 
+static void test_matrix_from_matrix(void)
+{
+	// matN(matM) keeps the overlapping elements and takes the rest from the identity;
+	// mat2(vec4) fills its two columns. HLSL has a shrinking cast only, MSL neither.
+	const char* src =
+		"layout(location = 0) in vec4 v_in;\n"
+		FS_MAIN("mat4 m4 = mat4(v_in, v_in.yzwx, v_in.zwxy, v_in.wxyz);\n"
+		        "mat3 m3 = mat3(m4);\n"
+		        "mat2 m2 = mat2(m3);\n"
+		        "mat2 m2b = mat2(m4);\n"
+		        "mat4 g4 = mat4(m3);\n"
+		        "mat4 g4b = mat4(m2);\n"
+		        "mat3 g3 = mat3(m2);\n"
+		        "mat3 s3 = mat3(m3);\n"
+		        "mat2 v2 = mat2(v_in);\n"
+		        "result = g4 * v_in + g4b * v_in + vec4(g3 * v_in.xyz + s3 * v_in.xyz, 0.0) + vec4(m2b * v_in.xy, v2 * v_in.xy);");
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_FRAGMENT);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) CHECK(validate_spirv(r.spirv, r.word_count));
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float3x3 m3 = (float3x3)(m4);") != NULL);
+			CHECK(strstr(r.hlsl, "float4x4 g4 = cf_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.hlsl, "float4x4 g4b = cf_mat4_from2(m2);") != NULL);
+			CHECK(strstr(r.hlsl, "float3x3 g3 = cf_mat3_from2(m2);") != NULL);
+			CHECK(strstr(r.hlsl, "float2x2 v2 = transpose(float2x2(v_in));") != NULL);
+			CHECK(strstr(r.msl, "float3x3 m3 = cf_mat3_from4(m4);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 m2 = cf_mat2_from3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 m2b = cf_mat2_from4(m4);") != NULL);
+			CHECK(strstr(r.msl, "float4x4 g4 = cf_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float4x4 g4b = cf_mat4_from2(m2);") != NULL);
+			CHECK(strstr(r.msl, "float3x3 g3 = cf_mat3_from2(m2);") != NULL);
+			CHECK(strstr(r.msl, "float3x3 s3 = float3x3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 v2 = cf_mat2_from_vec4(v_in);") != NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT, src, true, true);
+		if (r.success) {
+			CHECK(strstr(r.glsl300, "mat3 m3 = mat3(m4);") != NULL);
+			CHECK(strstr(r.wgsl, "var g4: mat4x4f = cspv_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.wgsl, "var v2: mat2x2f = cspv_mat2_from_vec4(") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// The issue's shader (#658).
+	expect_ok(CSPV_STAGE_VERTEX,
+		"layout(location = 0) in vec3 a_pos;\n"
+		"void main() { mat4 m = mat4(1.0); mat3 n = mat3(m); gl_Position = vec4(n * a_pos, 1.0); }\n");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("mat3 m = mat3(vec4(1.0));"), "requires 9 components, got 4");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("mat4 a = mat4(1.0); mat4 m = mat4(a, 1.0);"), "invalid constructor argument of type 'mat4'");
+}
+
 static void test_atomic_results(void)
 {
 	// SPIR-V always had the results.
@@ -3987,6 +4043,7 @@ int main(void)
 	TEST(test_layout_constant_expressions);
 	TEST(test_uimage2d);
 	TEST(test_hlsl_buffer_length_helpers);
+	TEST(test_matrix_from_matrix);
 	TEST(test_atomic_results);
 
 	if (g_has_naga) {

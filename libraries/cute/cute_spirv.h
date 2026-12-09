@@ -3,7 +3,7 @@
 		Licensing information can be found at the end of the file.
 	------------------------------------------------------------------------------
 
-	cute_spirv.h - v1.14
+	cute_spirv.h - v1.15
 
 	To create implementation (the function definitions)
 		#define CUTE_SPIRV_IMPLEMENTATION
@@ -159,6 +159,9 @@
 		                  statement does, it is a compile error. MSL atomicCompSwap
 		                  (a retry loop over the weak compare-exchange) and atomic
 		                  destinations cast by their own type, not the operand's.
+		1.15 (12/08/2026) Matrix constructors from a matrix of another size (mat3(m4),
+		                  mat4(m3): the overlapping elements, the rest from the
+		                  identity) and mat2(vec4).
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -3872,43 +3875,53 @@ static cspv_value cspv_gen_constructor(cspv_ctx* ctx, cspv_expr* e, cspv_type* t
 	}
 
 	if (type->kind == CSPV_T_MAT) {
-		// matN(scalar): diagonal. matN(columns or N*N scalars): column-major fill.
+		// matN(scalar): diagonal. matN(matM): the overlapping elements, the rest from the
+		// identity. matN(columns or N*N scalars): column-major fill.
 		int rows = type->rows;
 		int cols = type->cols;
 		uint32_t comps[16];
 		int n = 0;
-		if (argc == 1) {
+		for (int i = 0; i < argc; i++) {
 			cspv_type* at = NULL;
-			uint32_t a = cspv_gen_rvalue(ctx, e->u.call.args[0], &at);
-			if (!cspv_is_scalar(at)) cspv_errorf(ctx, e->line, "cannot construct '%s' from '%s'", cspv_type_name(type), cspv_type_name(at));
-			uint32_t d = cspv_convert(ctx, a, at, ctx->t_float, e->line);
-			uint32_t zero = cspv_const_float(ctx, 0.0f);
-			for (int c = 0; c < cols; c++) {
-				for (int r = 0; r < rows; r++) {
-					comps[n++] = (c == r) ? d : zero;
-				}
-			}
-		} else {
-			for (int i = 0; i < argc; i++) {
-				cspv_type* at = NULL;
-				uint32_t a = cspv_gen_rvalue(ctx, e->u.call.args[i], &at);
-				if (cspv_is_scalar(at)) {
-					if (n >= 16) cspv_errorf(ctx, e->line, "too many components for '%s'", cspv_type_name(type));
-					comps[n++] = cspv_convert(ctx, a, at, ctx->t_float, e->line);
-				} else if (cspv_is_vector(at)) {
-					for (int j = 0; j < at->cols; j++) {
-						if (n >= 16) cspv_errorf(ctx, e->line, "too many components for '%s'", cspv_type_name(type));
-						uint32_t x = cspv_new_id(ctx);
-						cspv_emit4(&ctx->body, CSpvOpCompositeExtract, cspv_type_id(ctx, at->elem), x, a, (uint32_t)j);
-						comps[n++] = cspv_convert(ctx, x, at->elem, ctx->t_float, e->line);
+			uint32_t a = cspv_gen_rvalue(ctx, e->u.call.args[i], &at);
+			if (argc == 1 && cspv_is_scalar(at)) {
+				uint32_t d = cspv_convert(ctx, a, at, ctx->t_float, e->line);
+				uint32_t zero = cspv_const_float(ctx, 0.0f);
+				for (int c = 0; c < cols; c++) {
+					for (int r = 0; r < rows; r++) {
+						comps[n++] = (c == r) ? d : zero;
 					}
-				} else {
-					cspv_errorf(ctx, e->line, "invalid constructor argument of type '%s'", cspv_type_name(at));
 				}
+			} else if (argc == 1 && at->kind == CSPV_T_MAT) {
+				uint32_t float_tid = cspv_type_id(ctx, ctx->t_float);
+				for (int c = 0; c < cols; c++) {
+					for (int r = 0; r < rows; r++) {
+						if (c < at->cols && r < at->rows) {
+							uint32_t x = cspv_new_id(ctx);
+							uint32_t w[5] = { float_tid, x, a, (uint32_t)c, (uint32_t)r };
+							cspv_emit(&ctx->body, CSpvOpCompositeExtract, w, 5);
+							comps[n++] = x;
+						} else {
+							comps[n++] = cspv_const_float(ctx, c == r ? 1.0f : 0.0f);
+						}
+					}
+				}
+			} else if (cspv_is_scalar(at)) {
+				if (n >= 16) cspv_errorf(ctx, e->line, "too many components for '%s'", cspv_type_name(type));
+				comps[n++] = cspv_convert(ctx, a, at, ctx->t_float, e->line);
+			} else if (cspv_is_vector(at)) {
+				for (int j = 0; j < at->cols; j++) {
+					if (n >= 16) cspv_errorf(ctx, e->line, "too many components for '%s'", cspv_type_name(type));
+					uint32_t x = cspv_new_id(ctx);
+					cspv_emit4(&ctx->body, CSpvOpCompositeExtract, cspv_type_id(ctx, at->elem), x, a, (uint32_t)j);
+					comps[n++] = cspv_convert(ctx, x, at->elem, ctx->t_float, e->line);
+				}
+			} else {
+				cspv_errorf(ctx, e->line, "invalid constructor argument of type '%s'", cspv_type_name(at));
 			}
-			if (n != rows * cols) {
-				cspv_errorf(ctx, e->line, "'%s' constructor requires %d components, got %d", cspv_type_name(type), rows * cols, n);
-			}
+		}
+		if (n != rows * cols) {
+			cspv_errorf(ctx, e->line, "'%s' constructor requires %d components, got %d", cspv_type_name(type), rows * cols, n);
 		}
 		// Build columns, then the matrix.
 		cspv_type* col_type = ctx->t_vec[rows - 2];
@@ -8974,13 +8987,15 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 		if (ctor->kind == CSPV_T_MAT) {
 			cspv_type* a0 = argc ? cspv_tp_rtype(g, args[0]) : NULL;
 			if (argc == 1 && a0 && a0->kind == CSPV_T_MAT) {
-				// matN(matM): dimension change via cast.
-				sfmt_append(*out, "(%s)(", cspv_hlsl_type_name(ctor));
+				// matN(matM): a cast shrinks; FXC has no widening cast, so cf_mat<N>_from<M>
+				// fills in the identity.
+				if (a0->cols < ctor->cols) sfmt_append(*out, "cf_mat%d_from%d(", ctor->cols, a0->cols);
+				else sfmt_append(*out, "(%s)(", cspv_hlsl_type_name(ctor));
 				cspv_tp_expr(g, args[0], 0);
 				spush(*out, ')');
 				return;
 			}
-			if (argc == 1) {
+			if (argc == 1 && !(a0 && a0->kind == CSPV_T_VEC)) {
 				// matN(scalar): diagonal matrix.
 				sfmt_append(*out, "cf_diag%d(", ctor->cols);
 				cspv_tp_expr(g, args[0], 0);
@@ -9518,6 +9533,9 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 		"float2x2 cf_diag2(float s) { return float2x2(s, 0, 0, s); }\n"
 		"float3x3 cf_diag3(float s) { return float3x3(s, 0, 0, 0, s, 0, 0, 0, s); }\n"
 		"float4x4 cf_diag4(float s) { return float4x4(s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, s); }\n"
+		"float3x3 cf_mat3_from2(float2x2 m) { return float3x3(m[0], 0, m[1], 0, 0, 0, 1); }\n"
+		"float4x4 cf_mat4_from2(float2x2 m) { return float4x4(m[0], 0, 0, m[1], 0, 0, 0, 0, 1, 0, 0, 0, 0, 1); }\n"
+		"float4x4 cf_mat4_from3(float3x3 m) { return float4x4(m[0], 0, m[1], 0, m[2], 0, 0, 0, 0, 1); }\n"
 		"uint cf_packHalf2x16(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }\n"
 		"float2 cf_unpackHalf2x16(uint u) { return float2(f16tof32(u & 0xFFFFu), f16tof32(u >> 16)); }\n"
 		"uint cf_packUnorm4x8(float4 v) { uint4 p = (uint4)round(saturate(v) * 255.0); return p.x | (p.y << 8) | (p.z << 16) | (p.w << 24); }\n"
@@ -9897,6 +9915,19 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 			}
 			spush(*out, ')');
 			return;
+		}
+		if (argc == 1 && ctor->kind == CSPV_T_MAT) {
+			// MSL constructs a matrix from a scalar, its columns or its components, and
+			// nothing else: another size of matrix, or mat2(vec4), goes through a helper.
+			cspv_type* a0 = cspv_tp_rtype(g, args[0]);
+			bool resize = a0 && a0->kind == CSPV_T_MAT && a0->cols != ctor->cols;
+			if (resize || (a0 && a0->kind == CSPV_T_VEC)) {
+				if (resize) sfmt_append(*out, "cf_mat%d_from%d(", ctor->cols, a0->cols);
+				else sappend(*out, "cf_mat2_from_vec4(");
+				cspv_tp_expr(g, args[0], 0);
+				spush(*out, ')');
+				return;
+			}
 		}
 		if (argc == 1 && ctor->kind == CSPV_T_VEC) {
 			cspv_type* a0 = cspv_tp_rtype(g, args[0]);
@@ -10436,6 +10467,13 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 		"template <typename T> T cf_degrees(T r) { return r * T(57.29577951308232); }\n"
 		// findLSB/findMSB: ctz and clz count 32 for no bit; a negative findMSB operand
 		// looks for its highest 0 bit, the highest 1 of its complement.
+		"float2x2 cf_mat2_from_vec4(float4 v) { return float2x2(v.xy, v.zw); }\n"
+		"float2x2 cf_mat2_from3(float3x3 m) { return float2x2(m[0].xy, m[1].xy); }\n"
+		"float2x2 cf_mat2_from4(float4x4 m) { return float2x2(m[0].xy, m[1].xy); }\n"
+		"float3x3 cf_mat3_from2(float2x2 m) { return float3x3(float3(m[0], 0), float3(m[1], 0), float3(0, 0, 1)); }\n"
+		"float3x3 cf_mat3_from4(float4x4 m) { return float3x3(m[0].xyz, m[1].xyz, m[2].xyz); }\n"
+		"float4x4 cf_mat4_from2(float2x2 m) { return float4x4(float4(m[0], 0, 0), float4(m[1], 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1)); }\n"
+		"float4x4 cf_mat4_from3(float3x3 m) { return float4x4(float4(m[0], 0), float4(m[1], 0), float4(m[2], 0), float4(0, 0, 0, 1)); }\n"
 		"template <typename T> T cf_lsb(T x) { return select(T(ctz(x)), ~T(0), x == T(0)); }\n"
 		"template <typename T> T cf_msb(T x) { return T(31) - T(clz(select(x, ~x, x < T(0)))); }\n"
 		// atomicCompSwap returns the original value: a weak compare-exchange retries while it
@@ -10799,6 +10837,7 @@ enum
 	CSPV_WGH_INVERSE = 1u << 4, // + (n - 2): cspv_inverse2..4.
 	CSPV_WGH_DIAG = 1u << 7,    // + (n - 2): cspv_diag2..4.
 	CSPV_WGH_MATCVT = 1u << 10, // + (from - 2) * 3 + (to - 2): cspv_mat<to>_from<from>.
+	CSPV_WGH_MAT2_VEC4 = 1u << 19,
 };
 
 static void cspv_wg_free(cspv_ctx* ctx)
@@ -11903,6 +11942,10 @@ static void cspv_wg_ctor(cspv_wg* g, cspv_expr* e, cspv_type* t)
 					sfmt_append(ctx->tp_out, "cspv_mat%d_from%d(", cols, a->cols);
 					cspv_wg_expr(g, args[0], 0);
 				}
+			} else if (a && a->kind == CSPV_T_VEC) {
+				g->helpers |= CSPV_WGH_MAT2_VEC4;
+				sappend(ctx->tp_out, "cspv_mat2_from_vec4(");
+				cspv_wg_expr_to(g, args[0], ctx->t_vec[2], 0);
 			} else {
 				g->helpers |= CSPV_WGH_DIAG << (cols - 2);
 				sfmt_append(ctx->tp_out, "cspv_diag%d(", cols);
@@ -13589,6 +13632,7 @@ static void cspv_wg_helpers(cspv_wg* g)
 		}
 		sappend(*out, ");\n}\n");
 	}
+	if (h & CSPV_WGH_MAT2_VEC4) sappend(*out, "\nfn cspv_mat2_from_vec4(v: vec4f) -> mat2x2f\n{\n\treturn mat2x2f(v.xy, v.zw);\n}\n");
 	for (int from = 2; from <= 4; from++) {
 		for (int to = 2; to <= 4; to++) {
 			if (!(h & (CSPV_WGH_MATCVT << ((from - 2) * 3 + (to - 2))))) continue;
