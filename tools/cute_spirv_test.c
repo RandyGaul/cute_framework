@@ -3437,15 +3437,15 @@ static void test_bit_functions(void)
 	{
 		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_BITS);
 		if (r.success) {
-			CHECK(strstr(r.hlsl, "int4(((int)countbits(v)), ((int)firstbitlow(v)), ((int)firstbithigh(v)), cf_bfe(v, 1, 3))") != NULL);
+			CHECK(strstr(r.hlsl, "int4(((int)countbits(v)), ((int)firstbitlow(v)), ((int)firstbithigh(v)), cf_bfe((int)(v), 1, 3))") != NULL);
 			CHECK(strstr(r.hlsl, "((int3)countbits(int3(v, -v, 3)))") != NULL);
 			CHECK(strstr(r.hlsl, "((int)reversebits(v))") != NULL);
 			CHECK(strstr(r.hlsl, "((int2)firstbithigh(uint2(u, 7u)))") != NULL);
-			CHECK(strstr(r.hlsl, "cf_bfi(u, 7u, 8, 4), reversebits(u)") != NULL);
+			CHECK(strstr(r.hlsl, "cf_bfi((uint)(u), (uint)(7u), 8, 4), reversebits(u)") != NULL);
 			CHECK(strstr(r.hlsl, "uint cf_bfe(uint v, int o, int b)") != NULL);
 			CHECK(strstr(r.hlsl, "int2 cf_bfi(int2 v, int2 n, int o, int b)") != NULL);
-			CHECK(strstr(r.msl, "int4(int(popcount(v)), int(cf_lsb(v)), int(cf_msb(v)), extract_bits(v, uint(1), uint(3)))") != NULL);
-			CHECK(strstr(r.msl, "insert_bits(u, 7u, uint(8), uint(4)), reverse_bits(u)") != NULL);
+			CHECK(strstr(r.msl, "int4(int(popcount(v)), int(cf_lsb(v)), int(cf_msb(v)), cf_bfe(int(v), uint(1), uint(3)))") != NULL);
+			CHECK(strstr(r.msl, "cf_bfi(uint(u), uint(7u), uint(8), uint(4)), reverse_bits(u)") != NULL);
 			CHECK(strstr(r.msl, "int2(cf_msb(uint2(u, 7u)))") != NULL);
 			CHECK(strstr(r.msl, "template <typename T> T cf_lsb(T x)") != NULL);
 		}
@@ -3490,6 +3490,25 @@ static void test_bit_functions(void)
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldExtract(5u, 1u, 2)));"), "cannot convert 'uint' to 'int'");
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldInsert(5u, 1.0, 0, 1)));"), "cannot convert 'float' to 'uint'");
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(findMSB(1, 2)));"), "expects 1 argument");
+}
+
+static void test_bit_function_literals(void)
+{
+	// Literal value operands: HLSL's cf_bfe/cf_bfi overloads and MSL's templates need one
+	// type picked for them, and MSL's go through helpers that take a field of 0 bits.
+	const char* src =
+		"layout(location = 0) flat in uint v_u;\n"
+		FS_MAIN("int c = bitfieldExtract(15, 1, 2) + bitfieldInsert(1, 3, 2, 2);\n"
+		        "uint d = bitfieldInsert(v_u, 3, 2, 2);\n"
+		        "result = vec4(float(c), float(d), 0.0, 1.0);");
+	CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+	if (r.success) {
+		CHECK(strstr(r.hlsl, "cf_bfe((int)(15), 1, 2) + cf_bfi((int)(1), (int)(3), 2, 2)") != NULL);
+		CHECK(strstr(r.hlsl, "cf_bfi((uint)(v_u), (uint)(3u), 2, 2)") != NULL);
+		CHECK(strstr(r.msl, "cf_bfe(int(15), uint(1), uint(2)) + cf_bfi(int(1), int(3), uint(2), uint(2))") != NULL);
+		CHECK(strstr(r.msl, "T cf_bfe(T v, uint o, uint b) { return b == 0u ? T(0) : extract_bits(v, o, b); }") != NULL);
+	}
+	cspv_free(&r);
 }
 
 static void test_bool_conversions(void)
@@ -3538,6 +3557,8 @@ static void test_bool_conversions(void)
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; uint u = b;"), "cannot convert 'bool' to 'uint'");
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = 1;"), "cannot convert 'int' to 'bool'");
 	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(1.0) + true;"), "invalid operands");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; mat2 m = mat2(1.0) * b;"), "invalid matrix operand");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; mat2 m = b * mat2(1.0);"), "invalid matrix operand");
 }
 
 #define FS_PROTOTYPES \
@@ -3884,12 +3905,12 @@ static void test_atomic_results(void)
 			const char* m = r.msl;
 			CHECK(strstr(m, "uint cf_cas(device atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }") != NULL);
 			CHECK(strstr(m, "int cf_cas(threadgroup atomic_int* p, int c, int v)") != NULL);
-			CHECK(strstr(m, "\t\tuint cf_at0 = atomic_fetch_add_explicit((device atomic_uint*)&(count[k]), 1u, memory_order_relaxed);\n\t\treturn cf_at0;\n") != NULL);
-			CHECK(strstr(m, "uint cf_at1 = atomic_fetch_add_explicit((device atomic_uint*)&(count[0]), 1u, memory_order_relaxed);\n\t\titems[cf_at1] = i;\n") != NULL);
-			CHECK(strstr(m, "uint cf_at4 = cf_cas((device atomic_uint*)&(pages[i % 16u]), 0u, i + 1u);") != NULL);
-			CHECK(strstr(m, "uint cf_at6 = atomic_exchange_explicit((device atomic_uint*)&(pages[16]), i, memory_order_relaxed);") != NULL);
-			CHECK(strstr(m, "uint cf_at8 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&((*next_slot)), 1u, memory_order_relaxed);") != NULL);
-			CHECK(strstr(m, "int cf_at10 = atomic_fetch_add_explicit((device atomic_int*)&(totals[64]), -1, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "\t\tuint cf_at0; cf_at0 = atomic_fetch_add_explicit((device atomic_uint*)&(count[k]), 1u, memory_order_relaxed);\n\t\treturn cf_at0;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at1; cf_at1 = atomic_fetch_add_explicit((device atomic_uint*)&(count[0]), 1u, memory_order_relaxed);\n\t\titems[cf_at1] = i;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at4; cf_at4 = cf_cas((device atomic_uint*)&(pages[i % 16u]), 0u, i + 1u);") != NULL);
+			CHECK(strstr(m, "uint cf_at6; cf_at6 = atomic_exchange_explicit((device atomic_uint*)&(pages[16]), i, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "uint cf_at8; cf_at8 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&((*next_slot)), 1u, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "int cf_at10; cf_at10 = atomic_fetch_add_explicit((device atomic_int*)&(totals[64]), -1, memory_order_relaxed);") != NULL);
 			CHECK(strstr(m, "\t\tcf_cas((device atomic_uint*)&(count[13]), 0u, 1u);\n") != NULL);
 			CHECK(strstr(m, "atomic_fetch_max_explicit((device atomic_uint*)&(count[14]), 5u, memory_order_relaxed);") != NULL);
 			CHECK(strstr(m, "atomicCompSwap") == NULL);
@@ -3993,6 +4014,26 @@ static void test_atomic_results(void)
 		}
 		cspv_free(&r);
 	}
+	// An atomic in a case that is not the last: MSL's temporary has no initializer, as C++
+	// refuses a case label that jumps past one.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"void main() {\n"
+			"	uint y = 0u;\n"
+			"	switch (c[1]) {\n"
+			"	case 0u: y = atomicAdd(c[0], 1u); break;\n"
+			"	case 1u: y = 2u; break;\n"
+			"	}\n"
+			"	c[2] = y;\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.msl, "uint cf_at0; cf_at0 = atomic_fetch_add_explicit(") != NULL);
+			CHECK(strstr(r.msl, "uint cf_at0 = ") == NULL);
+		}
+		cspv_free(&r);
+	}
 }
 
 int main(void)
@@ -4038,6 +4079,7 @@ int main(void)
 	TEST(test_storage_images);
 	TEST(test_storage_images_emitters);
 	TEST(test_bit_functions);
+	TEST(test_bit_function_literals);
 	TEST(test_bool_conversions);
 	TEST(test_prototypes);
 	TEST(test_layout_constant_expressions);

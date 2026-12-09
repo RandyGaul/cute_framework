@@ -3583,7 +3583,7 @@ static cspv_value cspv_gen_binop(cspv_ctx* ctx, int op, int line, uint32_t a, cs
 		cspv_type* mat_type = at->kind == CSPV_T_MAT ? at : bt;
 		uint32_t scalar = at->kind == CSPV_T_MAT ? b : a;
 		cspv_type* scalar_type = at->kind == CSPV_T_MAT ? bt : at;
-		if (!cspv_is_scalar(scalar_type)) cspv_errorf(ctx, line, "invalid matrix operand");
+		if (!cspv_is_scalar(scalar_type) || scalar_type->kind == CSPV_T_BOOL) cspv_errorf(ctx, line, "invalid matrix operand");
 		scalar = cspv_convert(ctx, scalar, scalar_type, ctx->t_float, line);
 		cspv_emit4(&ctx->body, CSpvOpMatrixTimesScalar, cspv_type_id(ctx, mat_type), result, mat, scalar);
 		return cspv_rvalue(mat_type, result);
@@ -7786,7 +7786,8 @@ static void cspv_tp_print_hoists(cspv_tp* g)
 		if (g->hlsl) {
 			cspv_hlsl_atomic_hoist(g, a, t);
 		} else {
-			sfmt_append(ctx->tp_out, "%s cf_at%d = ", cspv_hlsl_type_name(a->rtype), t);
+			// Declared without an initializer: C++ refuses a case label that jumps past one.
+			sfmt_append(ctx->tp_out, "%s cf_at%d; cf_at%d = ", cspv_hlsl_type_name(a->rtype), t, t);
 			cspv_msl_call(g, a);
 			sappend(ctx->tp_out, ";\n");
 		}
@@ -9225,10 +9226,16 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 			return;
 		}
 		if (!strcmp(name, "bitfieldExtract") || !strcmp(name, "bitfieldInsert")) {
+			// The value operands are cast to the result's type: an integer literal would
+			// otherwise match the int and uint overloads alike.
+			cspv_type* vt = cspv_tp_rtype(g, args[0]);
 			sappend(*out, !strcmp(name, "bitfieldExtract") ? "cf_bfe(" : "cf_bfi(");
 			for (int i = 0; i < argc; i++) {
+				bool value = vt && i < argc - 2;
 				if (i) sappend(*out, ", ");
-				cspv_tp_expr(g, args[i], 2);
+				if (value) sfmt_append(*out, "(%s)(", cspv_hlsl_type_name(vt));
+				cspv_tp_expr(g, args[i], value ? 0 : 2);
+				if (value) spush(*out, ')');
 			}
 			spush(*out, ')');
 			return;
@@ -10302,13 +10309,17 @@ static void cspv_msl_call(cspv_tp* g, cspv_expr* e)
 		}
 		bool extract = !strcmp(name, "bitfieldExtract");
 		if ((extract && argc == 3) || (!strcmp(name, "bitfieldInsert") && argc == 4)) {
-			sappend(*out, extract ? "extract_bits(" : "insert_bits(");
+			// The offset and the field width are uint in MSL; the value operands are cast to
+			// the result's type so the templates deduce one T from an int literal too.
+			cspv_type* vt = cspv_tp_rtype(g, args[0]);
+			sappend(*out, extract ? "cf_bfe(" : "cf_bfi(");
 			for (int i = 0; i < argc; i++) {
-				bool count = i >= argc - 2; // The offset and the field width are uint in MSL.
+				bool count = i >= argc - 2;
 				if (i) sappend(*out, ", ");
 				if (count) sappend(*out, "uint(");
-				cspv_tp_expr(g, args[i], count ? 0 : 2);
-				if (count) spush(*out, ')');
+				else if (vt) sfmt_append(*out, "%s(", cspv_hlsl_type_name(vt));
+				cspv_tp_expr(g, args[i], count || vt ? 0 : 2);
+				if (count || vt) spush(*out, ')');
 			}
 			spush(*out, ')');
 			return;
@@ -10476,6 +10487,10 @@ static void cspv_emit_msl(cspv_ctx* ctx)
 		"float4x4 cf_mat4_from3(float3x3 m) { return float4x4(float4(m[0], 0), float4(m[1], 0), float4(m[2], 0), float4(0, 0, 0, 1)); }\n"
 		"template <typename T> T cf_lsb(T x) { return select(T(ctz(x)), ~T(0), x == T(0)); }\n"
 		"template <typename T> T cf_msb(T x) { return T(31) - T(clz(select(x, ~x, x < T(0)))); }\n"
+		// bitfieldExtract of a field of 0 bits is 0, and bitfieldInsert of one leaves the
+		// base as it was; Apple GPUs' extract_bits returns other bits for a width of 0.
+		"template <typename T> T cf_bfe(T v, uint o, uint b) { return b == 0u ? T(0) : extract_bits(v, o, b); }\n"
+		"template <typename T> T cf_bfi(T v, T n, uint o, uint b) { return b == 0u ? v : insert_bits(v, n, o, b); }\n"
 		// atomicCompSwap returns the original value: a weak compare-exchange retries while it
 		// fails spuriously, that is while the value it saw is still the compared one.
 		"uint cf_cas(device atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }\n"
