@@ -3047,6 +3047,1059 @@ static void test_wgsl_no_dead_return(void)
 	cspv_free(&r);
 }
 
+//--------------------------------------------------------------------------------------------------
+// Storage images: image3D next to image2D, and the r8/rg8 formats.
+
+#define SPV_OP_CAPABILITY 17
+#define SPV_OP_TYPE_IMAGE 25
+#define SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS 49
+#define SPV_DIM_2D 1
+#define SPV_DIM_3D 2
+
+static bool spirv_has_capability(const uint32_t* words, size_t count, uint32_t cap)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_CAPABILITY && words[i + 1] == cap) return true;
+		i += n;
+	}
+	return false;
+}
+
+// A storage (Sampled = 2) OpTypeImage of the given Dim and ImageFormat.
+static bool spirv_has_storage_image(const uint32_t* words, size_t count, uint32_t dim, uint32_t format)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_TYPE_IMAGE && n == 9 && words[i + 3] == dim && words[i + 7] == 2 && words[i + 8] == format) return true;
+		i += n;
+	}
+	return false;
+}
+
+// A readonly image: SDL_GPU binds it as a sampled image, so Sampled is 1 and the format Unknown.
+static bool spirv_has_readonly_image(const uint32_t* words, size_t count, uint32_t dim)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_TYPE_IMAGE && n == 9 && words[i + 3] == dim && words[i + 7] == 1 && words[i + 8] == 0) return true;
+		i += n;
+	}
+	return false;
+}
+
+static const CSPV_ReflectionResource* find_storage_image(const CSPV_Result* r, const char* name)
+{
+	for (int i = 0; i < (int)asize(r->reflection.storage_images); i++) {
+		if (!strcmp(r->reflection.storage_images[i].name, name)) return r->reflection.storage_images + i;
+	}
+	return NULL;
+}
+
+// A compute shader with one image3D of each kind: readonly, write-only narrow, read-write
+// four-component float and narrow uint.
+#define CS_IMAGE3D \
+	"layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;\n" \
+	"layout(set = 0, binding = 0, r32f) uniform readonly image3D u_density;\n" \
+	"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_bricks;\n" \
+	"layout(set = 1, binding = 1, rgba16f) uniform image3D u_light;\n" \
+	"layout(set = 1, binding = 2, r32ui) uniform image3D u_counts;\n" \
+	"void main() {\n" \
+	"	ivec3 p = ivec3(gl_GlobalInvocationID);\n" \
+	"	ivec3 n = imageSize(u_bricks);\n" \
+	"	if (any(greaterThanEqual(p, n))) return;\n" \
+	"	vec4 d = imageLoad(u_density, p);\n" \
+	"	imageStore(u_bricks, p, vec4(d.x * 0.5));\n" \
+	"	imageStore(u_light, p, imageLoad(u_light, p) + d);\n" \
+	"	imageStore(u_counts, p, imageLoad(u_counts, p) + uvec4(uint(n.z)));\n" \
+	"}\n"
+
+static void test_storage_images(void)
+{
+	// image3D: OpTypeImage Dim3D with ivec3 coordinates and sizes, per format.
+	{
+		CSPV_Result r = cspv_compile(CS_IMAGE3D, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_readonly_image(r.spirv, r.word_count, SPV_DIM_3D));    // readonly r32f
+			CHECK(!spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 3));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 15)); // r8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 2));  // rgba16f
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 33)); // r32ui
+			CHECK(!spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 15));
+			CHECK(spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+			CHECK(asize(r.reflection.storage_images) == 4);
+			const CSPV_ReflectionResource* d = find_storage_image(&r, "u_density");
+			CHECK(d && d->readonly && d->set == 0 && d->binding == 0);
+			const CSPV_ReflectionResource* c = find_storage_image(&r, "u_counts");
+			CHECK(c && !c->readonly && c->set == 1 && c->binding == 2);
+		}
+		cspv_free(&r);
+	}
+	// One format in two dims is two image types; rg8 and r8 need StorageImageExtendedFormats.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"layout(set = 1, binding = 1, rg8) uniform image2D u_pair;\n"
+			"layout(set = 1, binding = 2, r8) uniform writeonly image3D u_vol;\n"
+			"void main() {\n"
+			"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+			"	vec4 v = imageLoad(u_pair, p);\n"
+			"	imageStore(u_mask, p, vec4(v.x));\n"
+			"	imageStore(u_pair, p, v.yxzw);\n"
+			"	imageStore(u_vol, ivec3(p, imageSize(u_vol).z - 1), v);\n"
+			"}\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 15)); // r8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 13)); // rg8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 15));
+			CHECK(spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+		}
+		cspv_free(&r);
+	}
+	// The core formats need no extra capability, in either dim.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(local_size_x = 4) in;\n"
+			"layout(set = 1, binding = 0, rgba8) uniform writeonly image3D u_vol;\n"
+			"void main() { imageStore(u_vol, ivec3(gl_GlobalInvocationID), vec4(1.0)); }\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_3D, 4));
+			CHECK(!spirv_has_capability(r.spirv, r.word_count, SPV_CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS));
+		}
+		cspv_free(&r);
+	}
+	// Graphics stages read image3D like image2D: readonly, in their resource set.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"layout(location = 0) in vec3 v_pos;\n"
+		"layout(set = 2, binding = 0, r8) uniform readonly image3D u_vol;\n"
+		FS_MAIN("result = imageLoad(u_vol, ivec3(v_pos * vec3(imageSize(u_vol))));"));
+
+	// Coordinates and sizes have the image's dimension.
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_vol;\n"
+		"void main() { imageStore(u_vol, ivec2(0), vec4(1.0)); }\n", "cannot convert 'ivec2' to 'ivec3'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform writeonly image3D u_vol;\n"
+		"layout(std430, set = 1, binding = 1) buffer Out { ivec2 sizes[]; };\n"
+		"void main() { sizes[0] = imageSize(u_vol); }\n", "cannot convert 'ivec3' to 'ivec2'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8) uniform image2D u_img;\n"
+		"void main() { vec4 v = imageLoad(u_img, ivec3(0)); }\n", "cannot convert 'ivec3' to 'ivec2'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0) uniform image3D u_vol;\n"
+		"void main() { }\n", "requires a format");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 4) in;\n"
+		"layout(set = 1, binding = 0, r8i) uniform image3D u_vol;\n"
+		"void main() { }\n", "unsupported layout qualifier 'r8i'");
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_hlsl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 4) in;\n"
+			"void put(image3D v) { }\n"
+			"void main() { }\n", "image3D function parameters are not supported in HLSL output", &o);
+		o.emit_hlsl = false;
+		o.emit_msl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 4) in;\n"
+			"void put(image3D v) { }\n"
+			"void main() { }\n", "image3D function parameters are not supported in MSL output", &o);
+	}
+}
+
+static void test_storage_image_access(void)
+{
+	// Images are declared as SDL_GPU binds them. A readonly image is a sampled image in
+	// SPIR-V, fetched and sized at level 0; MSL declares an image nothing loads from
+	// access::write, writeonly or not, as Metal refuses a texture made without shader reads
+	// for a read_write argument.
+	const char* src =
+		"layout(local_size_x = 8, local_size_y = 8) in;\n"
+		"layout(set = 0, binding = 0, r32f) uniform readonly image2D u_src;\n"
+		"layout(set = 1, binding = 0, rgba8) uniform image2D u_out;\n"
+		"layout(set = 1, binding = 1, r32f) uniform image2D u_acc;\n"
+		"void main() {\n"
+		"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+		"	if (any(greaterThanEqual(p, imageSize(u_src)))) return;\n"
+		"	vec4 v = imageLoad(u_src, p);\n"
+		"	imageStore(u_out, p, v);\n"
+		"	imageStore(u_acc, p, imageLoad(u_acc, p) + v);\n"
+		"}\n";
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_has_readonly_image(r.spirv, r.word_count, SPV_DIM_2D));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 4)); // rgba8
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 3)); // r32f, read and written
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		if (r.success) {
+			CHECK(strstr(r.msl, "texture2d<float, access::read> u_src;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::write> u_out;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::read_write> u_acc;") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 1) in;\n"
+		"layout(set = 1, binding = 0, r32f) uniform writeonly image2D img;\n"
+		"void main() { ivec2 p = ivec2(0); imageStore(img, p, imageLoad(img, p) + vec4(1.0)); }\n",
+		"'imageLoad' of writeonly image 'img'");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 1) in;\n"
+		"layout(set = 0, binding = 0, r32f) uniform readonly image2D img;\n"
+		"void main() { imageStore(img, ivec2(0), vec4(1.0)); }\n",
+		"'imageStore' to readonly image 'img'");
+}
+
+static void test_storage_images_emitters(void)
+{
+	// HLSL: RWTexture3D/Texture3D with the 2D element types (r8 is unorm float, like rgba8's
+	// unorm float4), a 3D cf_imgsize; MSL: texture3d with uint3 coordinates.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_IMAGE3D);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "Texture3D<float> u_density : register(t0, space0);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<unorm float> u_bricks : register(u0, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<float4> u_light : register(u1, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture3D<uint> u_counts : register(u2, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "int3 cf_imgsize(RWTexture3D<unorm float> t) { uint w, h, d; t.GetDimensions(w, h, d); return int3(w, h, d); }") != NULL);
+			CHECK(strstr(r.hlsl, "int3 n = cf_imgsize(u_bricks);") != NULL);
+			CHECK(strstr(r.msl, "texture3d<float, access::read> u_density;") != NULL);
+			CHECK(strstr(r.msl, "texture3d<float, access::write> u_bricks;") != NULL);
+			CHECK(strstr(r.msl, "texture3d<uint, access::read_write> u_counts;") != NULL);
+			CHECK(strstr(r.msl, "u_density.read(uint3(p))") != NULL);
+			CHECK(strstr(r.msl, ", uint3(p))") != NULL);
+			CHECK(strstr(r.msl, "u_bricks.get_depth()") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// HLSL images of fewer than four components hold that many: imageLoad pads to GLSL's
+	// texel with (0, 0, 1), imageStore keeps the image's own components. Four-component
+	// images index as they are.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_IMAGE3D);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float4 d = float4(u_density[p], 0.0, 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "u_bricks[p] = (") != NULL);
+			CHECK(strstr(r.hlsl, "uint4(u_counts[p], 0u, 0u, 1u)") != NULL);
+			CHECK(strstr(r.hlsl, "u_light[p] = u_light[p] + d;") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_FRAGMENT,
+			"layout(set = 2, binding = 0, rg16f) uniform readonly image2D u_rg;\n"
+			"layout(set = 2, binding = 1, r32f) uniform readonly image2D u_r;\n"
+			FS_MAIN("vec4 a = imageLoad(u_rg, ivec2(gl_FragCoord.xy)); result = a + imageLoad(u_r, ivec2(0));"));
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float4 a = float4(u_rg[(int2)(gl_FragCoord.xy)], 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "result = a + float4(u_r[(int2)(0)], 0.0, 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.msl, "u_rg.read(uint2(") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"layout(set = 1, binding = 1, rg8) uniform image2D u_pair;\n"
+			"void main() {\n"
+			"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+			"	vec4 v = imageLoad(u_pair, p);\n"
+			"	imageStore(u_mask, p, v);\n"
+			"	imageStore(u_pair, p, v.yxzw);\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "RWTexture2D<unorm float> u_mask") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture2D<unorm float2> u_pair") != NULL);
+			CHECK(strstr(r.hlsl, "float4 v = float4(u_pair[p], 0.0, 1.0);") != NULL);
+			CHECK(strstr(r.hlsl, "u_mask[p] = (v).x;") != NULL);
+			CHECK(strstr(r.hlsl, "u_pair[p] = (v.yxzw).xy;") != NULL);
+			CHECK(strstr(r.msl, "texture2d<float, access::read_write> u_pair") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// WGSL: texture_storage_3d, texture_3d load sides for split images, vec3i sizes, and the
+	// binding's dim in reflection; r8/rg8 are r8unorm/rg8unorm.
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_wgsl = true;
+		CSPV_Result r = cspv_compile_ex(CS_IMAGE3D, CSPV_STAGE_COMPUTE, &o);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			const char* s = r.wgsl;
+			CHECK(validate_wgsl(s));
+			CHECK(strstr(s, "var u_density: texture_storage_3d<r32float, read>;") != NULL);
+			CHECK(strstr(s, "var u_bricks: texture_storage_3d<r8unorm, write>;") != NULL);
+			CHECK(strstr(s, "var u_light: texture_storage_3d<rgba16float, write>;") != NULL);
+			CHECK(strstr(s, "var cspv_ld_u_light: texture_3d<f32>;") != NULL);
+			CHECK(strstr(s, "var u_counts: texture_storage_3d<r32uint, read_write>;") != NULL);
+			CHECK(strstr(s, "textureLoad(cspv_ld_u_light, p, 0)") != NULL);
+			CHECK(strstr(s, "vec3i(textureDimensions(u_bricks))") != NULL);
+			const CSPV_WgslBinding* b = find_wgsl_binding(&r, "u_bricks", CSPV_WGSL_STORAGE_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_3D && b->image_format == 15 && !strcmp(b->format, "r8unorm"));
+			b = find_wgsl_binding(&r, "u_light", CSPV_WGSL_SPLIT_LOAD_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_3D);
+			CHECK(asize(r.reflection.wgsl_splits) == 1);
+		}
+		cspv_free(&r);
+		r = cspv_compile_ex(
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, rg8) uniform writeonly image2D u_pair;\n"
+			"void main() { imageStore(u_pair, ivec2(gl_GlobalInvocationID.xy), vec4(0.5)); }\n", CSPV_STAGE_COMPUTE, &o);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(strstr(r.wgsl, "texture_storage_2d<rg8unorm, write>") != NULL);
+			const CSPV_WgslBinding* b = find_wgsl_binding(&r, "u_pair", CSPV_WGSL_STORAGE_TEXTURE);
+			CHECK(b && b->dim == CSPV_WGSL_DIM_2D && b->image_format == 13);
+		}
+		cspv_free(&r);
+	}
+	// GLSL ES 3.00: the compute capture pass records 2D texel targets only, so image3D is
+	// rejected there, as graphics stages reject every storage image. r8 image2D writes are
+	// ordinary float sites.
+	expect_es_err(CS_IMAGE3D, "compute shaders using image3D 'u_density' cannot run on GLES3");
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_glsl300 = true;
+		expect_err_ex(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) in vec3 v_pos;\n"
+			"layout(set = 2, binding = 0, r8) uniform readonly image3D u_vol;\n"
+			FS_MAIN("result = imageLoad(u_vol, ivec3(v_pos));"), "storage image 'u_vol' is not supported in GLSL ES 3.00 output", &o);
+	}
+	{
+		CSPV_Result r = s_compile_es(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8, local_size_y = 8) in;\n"
+			"layout(set = 1, binding = 0, r8) uniform writeonly image2D u_mask;\n"
+			"void main() { imageStore(u_mask, ivec2(gl_GlobalInvocationID.xy), vec4(0.25)); }\n");
+		if (r.success) {
+			CHECK(asize(r.reflection.write_sites) == 1);
+			if (asize(r.reflection.write_sites) == 1) {
+				CHECK(r.reflection.write_sites[0].image_format == 15);
+				CHECK(r.reflection.write_sites[0].type == CSPV_WRITE_FLOAT);
+			}
+		}
+		cspv_free(&r);
+	}
+}
+
+//--------------------------------------------------------------------------------------------------
+// Integer bit functions, bool conversions, function prototypes, constant expressions in layout
+// qualifiers, and uimage2D.
+
+#define SPV_OP_EXT_INST 12
+#define SPV_OP_SELECT 169
+#define SPV_OP_INOTEQUAL 171
+#define SPV_OP_FUNORD_NOTEQUAL 183
+#define SPV_OP_BITFIELD_INSERT 201
+#define SPV_OP_BITFIELD_SEXTRACT 202
+#define SPV_OP_BITFIELD_UEXTRACT 203
+#define SPV_OP_BIT_REVERSE 204
+#define SPV_OP_BIT_COUNT 205
+#define GLSL_STD_450_FIND_ILSB 73
+#define GLSL_STD_450_FIND_SMSB 74
+#define GLSL_STD_450_FIND_UMSB 75
+
+static int spirv_count(const uint32_t* words, size_t count, int opcode)
+{
+	int k = 0;
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) break;
+		if ((int)(words[i] & 0xFFFF) == opcode) k++;
+		i += n;
+	}
+	return k;
+}
+
+static bool spirv_has_ext_inst(const uint32_t* words, size_t count, uint32_t inst)
+{
+	size_t i = 5;
+	while (i < count) {
+		uint32_t n = words[i] >> 16;
+		if (!n) return false;
+		if ((words[i] & 0xFFFF) == SPV_OP_EXT_INST && n >= 5 && words[i + 4] == inst) return true;
+		i += n;
+	}
+	return false;
+}
+
+static CSPV_Result s_compile_with(CSPV_Stage stage, const char* src, bool es, bool wgsl)
+{
+	CSPV_Options o;
+	memset(&o, 0, sizeof(o));
+	o.emit_glsl300 = es;
+	o.emit_wgsl = wgsl;
+	CSPV_Result r = cspv_compile_ex(src, stage, &o);
+	CHECK_MSG(r.success, r.error_message);
+	if (r.success && r.wgsl) CHECK(validate_wgsl(r.wgsl));
+	return r;
+}
+
+// Every bit function, int and uint, scalar and vector.
+#define CS_BITS \
+	"layout(local_size_x = 8) in;\n" \
+	"layout(std430, set = 1, binding = 0) buffer Ints { ivec4 ints[]; };\n" \
+	"layout(std430, set = 1, binding = 1) buffer Uints { uvec4 uints[]; };\n" \
+	"void main() {\n" \
+	"	uint i = gl_GlobalInvocationID.x;\n" \
+	"	int v = int(i) - 4;\n" \
+	"	uint u = i * 0x01010101u;\n" \
+	"	ints[i] = ivec4(bitCount(v), findLSB(v), findMSB(v), bitfieldExtract(v, 1, 3));\n" \
+	"	ints[i + 8u] = ivec4(bitCount(ivec3(v, -v, 3)), bitfieldReverse(v)) + ivec4(findMSB(uvec2(u, 7u)), findLSB(uvec2(u)));\n" \
+	"	uints[i] = uvec4(bitfieldExtract(u, 4, 8), bitfieldInsert(u, 7u, 8, 4), bitfieldReverse(u), uint(bitCount(u) + findLSB(u) + findMSB(u)));\n" \
+	"	ivec2 w = bitfieldInsert(ivec2(v), ivec2(-1), 30, 2);\n" \
+	"	uints[i + 8u] = uvec4(uvec2(w), bitfieldExtract(uvec2(u), 28, 4));\n" \
+	"}\n"
+
+static void test_bit_functions(void)
+{
+	// SPIR-V: the core bit instructions and GLSL.std.450's Find*sb, signed or unsigned by the
+	// operand. bitCount/findLSB/findMSB yield int components whatever the operand's sign.
+	{
+		CSPV_Result r = cspv_compile(CS_BITS, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BIT_COUNT) == 3);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_SEXTRACT) == 1);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_UEXTRACT) == 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BITFIELD_INSERT) == 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_BIT_REVERSE) == 2);
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_ILSB));
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_SMSB));
+			CHECK(spirv_has_ext_inst(r.spirv, r.word_count, GLSL_STD_450_FIND_UMSB));
+		}
+		cspv_free(&r);
+	}
+	// HLSL: countbits/firstbitlow/firstbithigh/reversebits return uint, cast to GLSL's int
+	// results; the bitfield functions call helpers emitted only when used. MSL: popcount and
+	// extract/insert/reverse_bits, with cf_lsb/cf_msb for the -1 cases.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_BITS);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "int4(((int)countbits(v)), ((int)firstbitlow(v)), ((int)firstbithigh(v)), cf_bfe((int)(v), 1, 3))") != NULL);
+			CHECK(strstr(r.hlsl, "((int3)countbits(int3(v, -v, 3)))") != NULL);
+			CHECK(strstr(r.hlsl, "((int)reversebits(v))") != NULL);
+			CHECK(strstr(r.hlsl, "((int2)firstbithigh(uint2(u, 7u)))") != NULL);
+			CHECK(strstr(r.hlsl, "cf_bfi((uint)(u), (uint)(7u), 8, 4), reversebits(u)") != NULL);
+			CHECK(strstr(r.hlsl, "uint cf_bfe(uint v, int o, int b)") != NULL);
+			CHECK(strstr(r.hlsl, "int2 cf_bfi(int2 v, int2 n, int o, int b)") != NULL);
+			CHECK(strstr(r.msl, "int4(int(popcount(v)), int(cf_lsb(v)), int(cf_msb(v)), cf_bfe(int(v), uint(1), uint(3)))") != NULL);
+			CHECK(strstr(r.msl, "cf_bfi(uint(u), uint(7u), uint(8), uint(4)), reverse_bits(u)") != NULL);
+			CHECK(strstr(r.msl, "int2(cf_msb(uint2(u, 7u)))") != NULL);
+			CHECK(strstr(r.msl, "template <typename T> T cf_lsb(T x)") != NULL);
+		}
+		cspv_free(&r);
+		r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 8) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer Ints { int ints[]; };\n"
+			"void main() { ints[0] = bitCount(ints[1]); }\n");
+		if (r.success) CHECK(strstr(r.hlsl, "cf_bfe") == NULL);
+		cspv_free(&r);
+	}
+	// WGSL: the native functions, offsets and widths as u32.
+	{
+		CSPV_Result r = s_compile_with(CSPV_STAGE_COMPUTE, CS_BITS, false, true);
+		if (r.success) {
+			CHECK(strstr(r.wgsl, "vec4i(i32(countOneBits(v)), i32(firstTrailingBit(v)), i32(firstLeadingBit(v)), extractBits(v, u32(1), u32(3)))") != NULL);
+			CHECK(strstr(r.wgsl, "insertBits(u, 7u, u32(8), u32(4)), reverseBits(u)") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// GLSL ES 3.00 has none of them (they arrived in ES 3.10); a user function of the name is fine.
+	{
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_glsl300 = true;
+		expect_err_ex(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) flat in int v_i;\n"
+			FS_MAIN("result = vec4(float(bitCount(v_i)));"), "'bitCount' is not available in GLSL ES 3.00 output", &o);
+		expect_es_err(
+			"layout(local_size_x = 8) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer Out { uvec4 data[]; };\n"
+			"void main() { data[gl_GlobalInvocationID.x] = uvec4(findMSB(gl_GlobalInvocationID.x)); }\n",
+			"'findMSB' is not available in GLSL ES 3.00 output");
+		CSPV_Result r = s_compile_with(CSPV_STAGE_FRAGMENT,
+			"layout(location = 0) flat in int v_i;\n"
+			"int bitCount(int x) { return x + 1; }\n"
+			FS_MAIN("result = vec4(float(bitCount(v_i)));"), true, false);
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitCount(1.0)));"), "'bitCount' requires an int or uint argument");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(findLSB(true)));"), "'findLSB' requires an int or uint argument");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldExtract(5u, 1u, 2)));"), "cannot convert 'uint' to 'int'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(bitfieldInsert(5u, 1.0, 0, 1)));"), "cannot convert 'float' to 'uint'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(float(findMSB(1, 2)));"), "expects 1 argument");
+}
+
+static void test_bit_function_literals(void)
+{
+	// Literal value operands: HLSL's cf_bfe/cf_bfi overloads and MSL's templates need one
+	// type picked for them, and MSL's go through helpers that take a field of 0 bits.
+	const char* src =
+		"layout(location = 0) flat in uint v_u;\n"
+		FS_MAIN("int c = bitfieldExtract(15, 1, 2) + bitfieldInsert(1, 3, 2, 2);\n"
+		        "uint d = bitfieldInsert(v_u, 3, 2, 2);\n"
+		        "result = vec4(float(c), float(d), 0.0, 1.0);");
+	CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+	if (r.success) {
+		CHECK(strstr(r.hlsl, "cf_bfe((int)(15), 1, 2) + cf_bfi((int)(1), (int)(3), 2, 2)") != NULL);
+		CHECK(strstr(r.hlsl, "cf_bfi((uint)(v_u), (uint)(3u), 2, 2)") != NULL);
+		CHECK(strstr(r.msl, "cf_bfe(int(15), uint(1), uint(2)) + cf_bfi(int(1), int(3), uint(2), uint(2))") != NULL);
+		CHECK(strstr(r.msl, "T cf_bfe(T v, uint o, uint b) { return b == 0u ? T(0) : extract_bits(v, o, b); }") != NULL);
+	}
+	cspv_free(&r);
+}
+
+static void test_bool_conversions(void)
+{
+	// Constructors convert bools to numbers (1 or 0) and numbers to bools (true unless 0),
+	// scalars and vectors: OpSelect one way, OpINotEqual/OpFUnordNotEqual the other.
+	const char* src =
+		"layout(location = 0) flat in int v_i;\n"
+		"layout(location = 1) in vec2 v_f;\n"
+		FS_MAIN("bool b = v_i > 2;\n"
+		        "bvec3 bv = bvec3(b, !b, v_f.x > 0.5);\n"
+		        "uint u = uint(b) + uint(bool(v_i));\n"
+		        "int i = int(b) * 3;\n"
+		        "float f = float(b) + float(bool(v_f.y));\n"
+		        "uvec3 uv = uvec3(bv);\n"
+		        "bvec2 nz = bvec2(ivec2(v_i, 0));\n"
+		        "result = vec4(float(u), float(i), f, float(uv.x + uv.y)) + vec4(vec2(bvec2(v_f)), vec2(nz)) + vec4(b, 1.0, bv.xy);");
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_FRAGMENT);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_SELECT) >= 6);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_INOTEQUAL) >= 2);
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_FUNORD_NOTEQUAL) >= 2);
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "uint u = (uint)(b) + (uint)((bool)(v_i));") != NULL);
+			CHECK(strstr(r.hlsl, "uint3 uv = (uint3)(bv);") != NULL);
+			CHECK(strstr(r.msl, "uint u = uint(b) + uint(bool(v_i));") != NULL);
+			CHECK(strstr(r.msl, "uint3 uv = uint3(bv);") != NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT, src, true, true);
+		if (r.success) {
+			CHECK(strstr(r.glsl300, "uint u = uint(b) + uint(bool(") != NULL);
+			CHECK(strstr(r.wgsl, "var u: u32 = u32(b) + u32(bool(") != NULL);
+			CHECK(strstr(r.wgsl, "vec3u(bv)") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; uint u = b;"), "cannot convert 'bool' to 'uint'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = 1;"), "cannot convert 'int' to 'bool'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("result = vec4(1.0) + true;"), "invalid operands");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; mat2 m = mat2(1.0) * b;"), "invalid matrix operand");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("bool b = true; mat2 m = b * mat2(1.0);"), "invalid matrix operand");
+}
+
+#define FS_PROTOTYPES \
+	"float shade(float x);\n" \
+	"float shade(int n, float x);\n" \
+	"vec2 halve(vec2);\n" \
+	"void accumulate(inout float acc, float x);\n" \
+	"layout(location = 0) in vec2 v_uv;\n" \
+	"layout(location = 0) out vec4 result;\n" \
+	"void main() {\n" \
+	"	float acc = shade(v_uv.x);\n" \
+	"	accumulate(acc, shade(2, v_uv.y));\n" \
+	"	result = vec4(halve(v_uv), acc, unused(1.0, 2.0));\n" \
+	"}\n" \
+	"float shade(float x) { return x * 0.5; }\n" \
+	"float shade(int n, float x) { return float(n) * shade(x); }\n" \
+	"vec2 halve(vec2 v) { return v * 0.5; }\n" \
+	"void accumulate(inout float acc, float x) { acc += x; }\n" \
+	"float shade(float x);\n"
+
+static void test_prototypes(void)
+{
+	// A prototype makes a function callable before its definition. Parameters may be unnamed
+	// (in a definition too, for one it does not use), and declaring a function again changes
+	// nothing.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"float unused(float, float y);\n"
+		FS_PROTOTYPES
+		"float unused(float, float y) { return y; }\n");
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT,
+			"float unused(float, float y);\n"
+			FS_PROTOTYPES
+			"float unused(float, float y) { return y; }\n");
+		if (r.success) {
+			// HLSL and GLSL ES print forward declarations where the prototypes were, in the
+			// definitions' own words; MSL's member functions need none.
+			const char* fwd = strstr(r.hlsl, "float shade(float x);\n");
+			const char* body = strstr(r.hlsl, "void cf_main_()");
+			const char* def = strstr(r.hlsl, "float shade(float x)\n{");
+			CHECK(fwd && body && def && fwd < body && body < def);
+			CHECK(strstr(r.hlsl, "float unused(float cf_param0, float y);\n") != NULL);
+			CHECK(strstr(r.hlsl, "void accumulate(inout float acc, float x);\n") != NULL);
+			CHECK(strstr(r.hlsl, "float2 halve(float2 v);\n") != NULL);
+			CHECK(strstr(r.msl, "float shade(float x) thread\n") != NULL);
+			CHECK(strstr(r.msl, "float shade(float x);") == NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT,
+			"float unused(float, float y);\n"
+			FS_PROTOTYPES
+			"float unused(float, float y) { return y; }\n", true, true);
+		if (r.success) {
+			const char* fwd = strstr(r.glsl300, "float shade(float x);\n");
+			const char* def = strstr(r.glsl300, "float shade(float x)\n{");
+			CHECK(fwd && def && fwd < def);
+		}
+		cspv_free(&r);
+	}
+	// Functions calling each other through prototypes, without a cycle.
+	expect_ok(CSPV_STAGE_FRAGMENT,
+		"float a(float x);\n"
+		"float b(float x);\n"
+		"float c(float x) { return a(x) + b(x); }\n"
+		"float a(float x) { return b(x) * 2.0; }\n"
+		"float b(float x) { return x + 1.0; }\n"
+		FS_MAIN("result = vec4(c(1.0));"));
+
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n" FS_MAIN("result = vec4(1.0);"), "function 'f' is declared but never defined");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n" FS_MAIN("result = vec4(f(1.0));"), "function 'f' is declared but never defined");
+	// A prototype allows a call cycle, which every target forbids.
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n"
+		"float f(float x) { return x > 0.0 ? f(x - 1.0) : 0.0; }\n"
+		FS_MAIN("result = vec4(f(3.0));"), "'f' calls itself, directly or through other functions; recursion is not supported");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float g(float x);\n"
+		"float f(float x) { return g(x); }\n"
+		"float g(float x) { return f(x); }\n"
+		FS_MAIN("result = vec4(1.0);"), "calls itself, directly or through other functions");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x);\n"
+		"int f(float x) { return 1; }\n"
+		FS_MAIN("result = vec4(1.0);"), "'f' is declared returning 'float' and 'int'");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"void f(out float x);\n"
+		"void f(float x) { }\n"
+		FS_MAIN("result = vec4(1.0);"), "'f' is declared with different in/out/inout qualifiers for parameter 1");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"float f(float x) { return x; }\n"
+		"float f(float x);\n"
+		"float f(float x) { return x; }\n"
+		FS_MAIN("result = vec4(1.0);"), "redefinition of 'f'");
+}
+
+static void test_layout_constant_expressions(void)
+{
+	// Layout values are integer constant expressions: literals, macros, const globals,
+	// arithmetic, shifts, bitwise operators and parentheses.
+	{
+		CSPV_Result r = cspv_compile(
+			"#define BASE 1\n"
+			"#define WIDE 16\n"
+			"const int K = 2;\n"
+			"layout(local_size_x = WIDE / 2, local_size_y = (BASE << 1) + K % 2, local_size_z = ~(-3)) in;\n"
+			"layout(std430, set = BASE, binding = BASE - 1) buffer A { uint a[]; };\n"
+			"layout(set = K, binding = (K - 1) | 0) uniform U { vec4 u; };\n"
+			"void main() { a[0] = uint(u.x); }\n", CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(r.reflection.local_size[0] == 8 && r.reflection.local_size[1] == 2 && r.reflection.local_size[2] == 2);
+			CHECK(asize(r.reflection.storage_buffers) == 1);
+			if (asize(r.reflection.storage_buffers) == 1) {
+				CHECK(r.reflection.storage_buffers[0].set == 1 && r.reflection.storage_buffers[0].binding == 0);
+			}
+			CHECK(asize(r.reflection.uniform_blocks) == 1);
+			if (asize(r.reflection.uniform_blocks) == 1) {
+				CHECK(r.reflection.uniform_blocks[0].set == 2 && r.reflection.uniform_blocks[0].binding == 1);
+			}
+		}
+		cspv_free(&r);
+	}
+	// uint operands fold as unsigned (0xFFFFFFF0u / 0x10000000u is 15, not -16 / 2^28 = 0), and
+	// a shift has its left operand's type, as array sizes show too.
+	{
+		CSPV_Result r = cspv_compile(
+			"layout(location = 0xFFFFFFF0u / 0x10000000u) in vec4 in_pos;\n"
+			"layout(set = 1, binding = 0) uniform U { vec4 u_v[(0xFFFFFFFFu >> 30) + (-8 >> 1) + 4]; };\n"
+			"void main() { gl_Position = in_pos + u_v[2]; }\n", CSPV_STAGE_VERTEX);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(asize(r.reflection.inputs) == 1 && r.reflection.inputs[0].location == 15);
+			CHECK(asize(r.reflection.uniform_members) == 1 && r.reflection.uniform_members[0].array_length == 3);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 8 / 0) in;\nvoid main() { }\n", "division by zero in a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 8 % (2 - 2)) in;\nvoid main() { }\n", "division by zero in a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(std430, set = 1, binding = 1 - 2) buffer A { uint a[]; };\n"
+		"void main() { }\n", "layout qualifier 'binding' cannot be negative");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = 2.0) in;\nvoid main() { }\n", "expected an integer constant expression for layout qualifier 'local_size_x'");
+	expect_err(CSPV_STAGE_COMPUTE, "int n = 4;\nlayout(local_size_x = n) in;\nvoid main() { }\n", "expected a constant expression");
+	expect_err(CSPV_STAGE_COMPUTE, "layout(local_size_x = true + 1) in;\nvoid main() { }\n", "invalid operands in a constant expression");
+}
+
+static void test_uimage2d(void)
+{
+	// uimage2D is image2D spelled for the unsigned integer formats; both name the same image.
+	const char* src =
+		"layout(local_size_x = 8, local_size_y = 8) in;\n"
+		"layout(set = 1, binding = 0, r32ui) uniform uimage2D u_counts;\n"
+		"layout(set = 1, binding = 1, rgba8ui) uniform writeonly uimage2D u_ids;\n"
+		"layout(set = 1, binding = 2, r32ui) uniform image2D u_same;\n"
+		"void main() {\n"
+		"	ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+		"	uvec4 c = imageLoad(u_counts, p);\n"
+		"	imageStore(u_ids, p, c + uvec4(1u));\n"
+		"	imageStore(u_counts, p, c + imageLoad(u_same, p));\n"
+		"}\n";
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_COMPUTE);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) {
+			CHECK(validate_spirv(r.spirv, r.word_count));
+			CHECK(spirv_count(r.spirv, r.word_count, SPV_OP_TYPE_IMAGE) == 2);
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 33));
+			CHECK(spirv_has_storage_image(r.spirv, r.word_count, SPV_DIM_2D, 32));
+			CHECK(asize(r.reflection.storage_images) == 3);
+		}
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "RWTexture2D<uint> u_counts : register(u0, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "RWTexture2D<uint4> u_ids : register(u1, space1);") != NULL);
+			CHECK(strstr(r.msl, "texture2d<uint, access::read_write> u_counts;") != NULL);
+		}
+		cspv_free(&r);
+	}
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0, rgba8) uniform uimage2D u_img;\n"
+		"void main() { }\n", "uimage2D 'u_img' needs an unsigned integer format (r32ui or rgba8ui)");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0, r32ui) uniform iimage2D u_img;\n"
+		"void main() { }\n", "iimage2D 'u_img' needs a signed integer format, which this dialect does not have");
+	expect_err(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(set = 1, binding = 0) uniform uimage2D u_img;\n"
+		"void main() { }\n", "requires a format");
+}
+
+static void test_hlsl_buffer_length_helpers(void)
+{
+	// The per-buffer _len() helpers name their locals apart from any buffer: a buffer named c
+	// or s once shadowed them.
+	CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+		"layout(local_size_x = 8) in;\n"
+		"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+		"layout(std430, set = 1, binding = 1) buffer S { uint s[]; };\n"
+		"void main() { c[0] = s[0]; }\n");
+	if (r.success) {
+		CHECK(strstr(r.hlsl, "uint c_len() { uint cf_n, cf_s; c.GetDimensions(cf_n, cf_s); return cf_n; }") != NULL);
+		CHECK(strstr(r.hlsl, "uint s_len() { uint cf_n, cf_s; s.GetDimensions(cf_n, cf_s); return cf_n; }") != NULL);
+	}
+	cspv_free(&r);
+}
+
+//--------------------------------------------------------------------------------------------------
+// Atomic results used in expressions. HLSL's Interlocked* return the original value through an
+// out parameter, so HLSL (and MSL, to fix the order of several atomics) compute such an atomic
+// just before its statement into a temporary; where that could change what the statement
+// does, the shader is rejected.
+
+#define CS_ATOMIC_RESULTS \
+	"layout(local_size_x = 64) in;\n" \
+	"layout(std430, set = 1, binding = 0) buffer Count { uint count[]; };\n" \
+	"layout(std430, set = 1, binding = 1) buffer Items { uint items[]; };\n" \
+	"layout(std430, set = 1, binding = 2) buffer Pages { uint pages[]; };\n" \
+	"layout(std430, set = 1, binding = 3) buffer Totals { int totals[]; };\n" \
+	"shared uint next_slot;\n" \
+	"uint take(uint k) { return atomicAdd(count[k], 1u); }\n" \
+	"void main() {\n" \
+	"	uint i = gl_GlobalInvocationID.x;\n" \
+	"	if (gl_LocalInvocationIndex == 0u) next_slot = 0u;\n" \
+	"	barrier();\n" \
+	"	items[atomicAdd(count[0], 1u)] = i;\n" \
+	"	uint slot = atomicAdd(count[1], 2u), next = slot + atomicAdd(count[2], 1u);\n" \
+	"	if (i >= 256u) {\n" \
+	"	} else if (atomicCompSwap(pages[i % 16u], 0u, i + 1u) == 0u) {\n" \
+	"		items[atomicAdd(count[3], 1u)] = atomicExchange(pages[16], i) + take(4u);\n" \
+	"	}\n" \
+	"	while (atomicAdd(count[5], 1u) < 100u) {\n" \
+	"		if (i > 1000u) continue;\n" \
+	"		atomicAdd(count[6], 1u);\n" \
+	"	}\n" \
+	"	for (uint k = atomicAdd(next_slot, 1u); k < atomicMin(count[7], 8u); k++) {\n" \
+	"		totals[k] = atomicAdd(totals[64], -1);\n" \
+	"	}\n" \
+	"	switch (atomicMax(count[8], i)) { case 0u: count[9] = next; break; default: break; }\n" \
+	"	atomicAdd(count[atomicAdd(count[10], 1u) % 2u + 11u], 1u);\n" \
+	"	atomicCompSwap(count[13], 0u, 1u);\n" \
+	"	atomicMax(count[14], 5);\n" \
+	"}\n"
+
+static void test_matrix_from_matrix(void)
+{
+	// matN(matM) keeps the overlapping elements and takes the rest from the identity;
+	// mat2(vec4) fills its two columns. HLSL has a shrinking cast only, MSL neither.
+	const char* src =
+		"layout(location = 0) in vec4 v_in;\n"
+		FS_MAIN("mat4 m4 = mat4(v_in, v_in.yzwx, v_in.zwxy, v_in.wxyz);\n"
+		        "mat3 m3 = mat3(m4);\n"
+		        "mat2 m2 = mat2(m3);\n"
+		        "mat2 m2b = mat2(m4);\n"
+		        "mat4 g4 = mat4(m3);\n"
+		        "mat4 g4b = mat4(m2);\n"
+		        "mat3 g3 = mat3(m2);\n"
+		        "mat3 s3 = mat3(m3);\n"
+		        "mat2 v2 = mat2(v_in);\n"
+		        "result = g4 * v_in + g4b * v_in + vec4(g3 * v_in.xyz + s3 * v_in.xyz, 0.0) + vec4(m2b * v_in.xy, v2 * v_in.xy);");
+	{
+		CSPV_Result r = cspv_compile(src, CSPV_STAGE_FRAGMENT);
+		CHECK_MSG(r.success, r.error_message);
+		if (r.success) CHECK(validate_spirv(r.spirv, r.word_count));
+		cspv_free(&r);
+	}
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_FRAGMENT, src);
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "float3x3 m3 = (float3x3)(m4);") != NULL);
+			CHECK(strstr(r.hlsl, "float4x4 g4 = cf_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.hlsl, "float4x4 g4b = cf_mat4_from2(m2);") != NULL);
+			CHECK(strstr(r.hlsl, "float3x3 g3 = cf_mat3_from2(m2);") != NULL);
+			CHECK(strstr(r.hlsl, "float2x2 v2 = transpose(float2x2(v_in));") != NULL);
+			CHECK(strstr(r.msl, "float3x3 m3 = cf_mat3_from4(m4);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 m2 = cf_mat2_from3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 m2b = cf_mat2_from4(m4);") != NULL);
+			CHECK(strstr(r.msl, "float4x4 g4 = cf_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float4x4 g4b = cf_mat4_from2(m2);") != NULL);
+			CHECK(strstr(r.msl, "float3x3 g3 = cf_mat3_from2(m2);") != NULL);
+			CHECK(strstr(r.msl, "float3x3 s3 = float3x3(m3);") != NULL);
+			CHECK(strstr(r.msl, "float2x2 v2 = cf_mat2_from_vec4(v_in);") != NULL);
+		}
+		cspv_free(&r);
+		r = s_compile_with(CSPV_STAGE_FRAGMENT, src, true, true);
+		if (r.success) {
+			CHECK(strstr(r.glsl300, "mat3 m3 = mat3(m4);") != NULL);
+			CHECK(strstr(r.wgsl, "var g4: mat4x4f = cspv_mat4_from3(m3);") != NULL);
+			CHECK(strstr(r.wgsl, "var v2: mat2x2f = cspv_mat2_from_vec4(") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// The issue's shader (#658).
+	expect_ok(CSPV_STAGE_VERTEX,
+		"layout(location = 0) in vec3 a_pos;\n"
+		"void main() { mat4 m = mat4(1.0); mat3 n = mat3(m); gl_Position = vec4(n * a_pos, 1.0); }\n");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("mat3 m = mat3(vec4(1.0));"), "requires 9 components, got 4");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("mat4 a = mat4(1.0); mat4 m = mat4(a, 1.0);"), "invalid constructor argument of type 'mat4'");
+}
+
+static void test_atomic_results(void)
+{
+	// SPIR-V always had the results.
+	expect_ok(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+
+	// HLSL: each used result is computed just before its statement, in evaluation order; a
+	// declaration list splits so each initializer runs after the declarators before it, an
+	// else-if nests, and a loop condition moves to the top of the body, where `continue`
+	// comes back to. Atomics whose results go unused stay plain calls.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+		if (r.success) {
+			const char* h = r.hlsl;
+			CHECK(strstr(h, "uint take(uint k)\n{\n\tuint cf_at0; InterlockedAdd(count[k], 1u, cf_at0);\n\treturn cf_at0;\n}") != NULL);
+			CHECK(strstr(h, "\tuint cf_at1; InterlockedAdd(count[0], 1u, cf_at1);\n\titems[cf_at1] = i;\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at2; InterlockedAdd(count[1], 2u, cf_at2);\n\tuint slot = cf_at2;\n"
+			                "\tuint cf_at3; InterlockedAdd(count[2], 1u, cf_at3);\n\tuint next = slot + cf_at3;\n") != NULL);
+			CHECK(strstr(h, "\telse\n\t{\n\t\tuint cf_at4; InterlockedCompareExchange(pages[i % 16u], 0u, i + 1u, cf_at4);\n\t\tif (cf_at4 == 0u)\n") != NULL);
+			CHECK(strstr(h, "uint cf_at5; InterlockedAdd(count[3], 1u, cf_at5);\n\t\t\tuint cf_at6; InterlockedExchange(pages[16], i, cf_at6);\n\t\t\titems[cf_at5] = cf_at6 + take(4u);\n") != NULL);
+			CHECK(strstr(h, "\twhile (true)\n\t{\n\t\tuint cf_at7; InterlockedAdd(count[5], 1u, cf_at7);\n\t\tif (!(cf_at7 < 100u))\n\t\t\tbreak;\n") != NULL);
+			CHECK(strstr(h, "\t{\n\t\tuint cf_at8; InterlockedAdd(next_slot, 1u, cf_at8);\n\t\tuint k = cf_at8;\n\t\tfor (; ; k++)\n\t\t{\n"
+			                "\t\t\tuint cf_at9; InterlockedMin(count[7], 8u, cf_at9);\n\t\t\tif (!(k < cf_at9))\n\t\t\t\tbreak;\n") != NULL);
+			CHECK(strstr(h, "int cf_at10; InterlockedAdd(totals[64], -1, cf_at10);\n\t\t\ttotals[k] = cf_at10;\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at11; InterlockedMax(count[8], i, cf_at11);\n\tswitch (cf_at11)\n") != NULL);
+			CHECK(strstr(h, "\tuint cf_at12; InterlockedAdd(count[10], 1u, cf_at12);\n\tInterlockedAdd(count[cf_at12 % 2u + 11u], 1u);\n") != NULL);
+			CHECK(strstr(h, "\tInterlockedCompareStore(count[13], 0u, 1u);\n") != NULL);
+			CHECK(strstr(h, "\tInterlockedAdd(count[6], 1u);\n") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// MSL: the same temporaries; atomicCompSwap is cf_cas, a retry loop over the weak
+	// compare-exchange; the destination's pointer type is its own (count[14] stays atomic_uint
+	// with an int operand).
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, CS_ATOMIC_RESULTS);
+		if (r.success) {
+			const char* m = r.msl;
+			CHECK(strstr(m, "uint cf_cas(device atomic_uint* p, uint c, uint v) { uint e = c; while (!atomic_compare_exchange_weak_explicit(p, &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) {} return e; }") != NULL);
+			CHECK(strstr(m, "int cf_cas(threadgroup atomic_int* p, int c, int v)") != NULL);
+			CHECK(strstr(m, "\t\tuint cf_at0; cf_at0 = atomic_fetch_add_explicit((device atomic_uint*)&(count[k]), 1u, memory_order_relaxed);\n\t\treturn cf_at0;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at1; cf_at1 = atomic_fetch_add_explicit((device atomic_uint*)&(count[0]), 1u, memory_order_relaxed);\n\t\titems[cf_at1] = i;\n") != NULL);
+			CHECK(strstr(m, "uint cf_at4; cf_at4 = cf_cas((device atomic_uint*)&(pages[i % 16u]), 0u, i + 1u);") != NULL);
+			CHECK(strstr(m, "uint cf_at6; cf_at6 = atomic_exchange_explicit((device atomic_uint*)&(pages[16]), i, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "uint cf_at8; cf_at8 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&((*next_slot)), 1u, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "int cf_at10; cf_at10 = atomic_fetch_add_explicit((device atomic_int*)&(totals[64]), -1, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "\t\tcf_cas((device atomic_uint*)&(count[13]), 0u, 1u);\n") != NULL);
+			CHECK(strstr(m, "atomic_fetch_max_explicit((device atomic_uint*)&(count[14]), 5u, memory_order_relaxed);") != NULL);
+			CHECK(strstr(m, "atomicCompSwap") == NULL);
+		}
+		cspv_free(&r);
+	}
+	// The prefix-scan shape test_compute compiles to SPIR-V, through HLSL and MSL too.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 256) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer data_buffer { uint data[]; };\n"
+			"shared uint total;\n"
+			"void main() {\n"
+			"	uint i = gl_LocalInvocationIndex;\n"
+			"	uint old = atomicMax(data[0], i);\n"
+			"	old += atomicMin(data[1], 4u) + atomicExchange(data[2], 7u);\n"
+			"	old += atomicCompSwap(data[3], 0u, 1u) + atomicAnd(data[4], 3u) + atomicOr(data[5], 1u) + atomicXor(data[6], 2u) + atomicAdd(total, 1u);\n"
+			"	data[i + 8u] = old;\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "InterlockedXor(data[6], 2u, cf_at") != NULL);
+			CHECK(strstr(r.hlsl, "InterlockedAdd(total, 1u, cf_at") != NULL);
+		}
+		cspv_free(&r);
+	}
+
+	// What cannot move ahead of its statement: an atomic that might not run, one after a side
+	// effect or after a read of its own variable, or with side effects in its arguments, and
+	// one in a do-while condition or a for increment (no place runs it at the right time).
+	static const struct { const char* body; const char* error; } s_refused[] = {
+		{ "y = x > 0u ? atomicAdd(c[0], 1u) : 0u;", "the result of 'atomicAdd' in an operand of &&, || or ?:" },
+		{ "if (x > 0u && atomicAdd(c[0], 1u) == 0u) y = 1u;", "the result of 'atomicAdd' in an operand of &&, || or ?:" },
+		{ "if (x > 0u || atomicExchange(c[0], 1u) == 0u) y = 1u;", "the result of 'atomicExchange' in an operand of &&, || or ?:" },
+		{ "y = x++ + atomicAdd(c[0], 1u);", "the result of 'atomicAdd' after an assignment, increment or function call in the same statement" },
+		{ "y = (x = 2u) + atomicAdd(c[0], 1u);", "after an assignment, increment or function call" },
+		{ "y = f(x) + atomicAdd(c[0], 1u);", "after an assignment, increment or function call" },
+		{ "y = c[1] + atomicAdd(c[0], 1u);", "the result of 'atomicAdd' after a read of 'c' in the same statement" },
+		{ "c[0] += atomicAdd(c[0], 1u);", "after a read of 'c'" },
+		{ "y = atomicAdd(c[x++], 1u);", "side effects in the arguments of 'atomicAdd' are not supported in HLSL/MSL output when its result is used" },
+		{ "do { y++; } while (atomicAdd(c[0], 1u) < 3u);", "the result of 'atomicAdd' in a do-while condition is not supported in HLSL/MSL output" },
+		{ "for (uint k = 0u; k < 3u; k += atomicAdd(c[0], 1u)) { y++; }", "the result of 'atomicAdd' in a for loop's increment is not supported in HLSL/MSL output" },
+	};
+	for (int i = 0; i < (int)(sizeof(s_refused) / sizeof(s_refused[0])); i++) {
+		char* src = sfmake(
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"uint f(uint v) { return v; }\n"
+			"void main() {\n"
+			"	uint x = 1u; uint y = 0u;\n"
+			"	%s\n"
+			"	d[0] = y;\n"
+			"}\n", s_refused[i].body);
+		// SPIR-V has the results in place; both transpilers refuse.
+		expect_ok(CSPV_STAGE_COMPUTE, src);
+		CSPV_Options o;
+		memset(&o, 0, sizeof(o));
+		o.emit_hlsl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE, src, s_refused[i].error, &o);
+		o.emit_hlsl = false;
+		o.emit_msl = true;
+		expect_err_ex(CSPV_STAGE_COMPUTE, src, s_refused[i].error, &o);
+		sfree(src);
+	}
+	// And what can: a read of another variable before it, anything after it, nested atomics,
+	// a write to its own variable's other element after it, and an assignment's destination.
+	static const char* s_accepted[] = {
+		"y = d[1] + atomicAdd(c[0], 1u);",
+		"y = atomicAdd(c[0], 1u) + c[1] + f(x);",
+		"y = atomicAdd(c[atomicAdd(d[0], 1u)], atomicAdd(d[1], 1u));",
+		"c[1] = atomicAdd(c[0], 1u);",
+		"for (uint k = 0u; k < 3u; atomicAdd(c[0], 1u)) { y++; }",
+	};
+	for (int i = 0; i < (int)(sizeof(s_accepted) / sizeof(s_accepted[0])); i++) {
+		char* src = sfmake(
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"uint f(uint v) { return v; }\n"
+			"void main() {\n"
+			"	uint x = 1u; uint y = 0u;\n"
+			"	%s\n"
+			"	d[0] = y;\n"
+			"}\n", s_accepted[i]);
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE, src);
+		cspv_free(&r);
+		sfree(src);
+	}
+	{
+		// Nested atomics run innermost first, each before the one using it.
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"layout(std430, set = 1, binding = 1) buffer D { uint d[]; };\n"
+			"void main() { d[2] = atomicAdd(c[atomicAdd(d[0], 1u)], atomicAdd(d[1], 1u)); }\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "\tuint cf_at0; InterlockedAdd(d[0], 1u, cf_at0);\n"
+			                     "\tuint cf_at1; InterlockedAdd(d[1], 1u, cf_at1);\n"
+			                     "\tuint cf_at2; InterlockedAdd(c[cf_at0], cf_at1, cf_at2);\n"
+			                     "\td[2] = cf_at2;\n") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// An atomic in a case that is not the last: MSL's temporary has no initializer, as C++
+	// refuses a case label that jumps past one.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer C { uint c[]; };\n"
+			"void main() {\n"
+			"	uint y = 0u;\n"
+			"	switch (c[1]) {\n"
+			"	case 0u: y = atomicAdd(c[0], 1u); break;\n"
+			"	case 1u: y = 2u; break;\n"
+			"	}\n"
+			"	c[2] = y;\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.msl, "uint cf_at0; cf_at0 = atomic_fetch_add_explicit(") != NULL);
+			CHECK(strstr(r.msl, "uint cf_at0 = ") == NULL);
+		}
+		cspv_free(&r);
+	}
+}
+
 int main(void)
 {
 	detect_spirv_val();
@@ -3087,6 +4140,18 @@ int main(void)
 	TEST(test_emitters);
 	TEST(test_compute_es);
 	TEST(test_frag_depth);
+	TEST(test_storage_images);
+	TEST(test_storage_image_access);
+	TEST(test_storage_images_emitters);
+	TEST(test_bit_functions);
+	TEST(test_bit_function_literals);
+	TEST(test_bool_conversions);
+	TEST(test_prototypes);
+	TEST(test_layout_constant_expressions);
+	TEST(test_uimage2d);
+	TEST(test_hlsl_buffer_length_helpers);
+	TEST(test_matrix_from_matrix);
+	TEST(test_atomic_results);
 
 	if (g_has_naga) {
 		printf("\nWGSL validated by naga:\n");

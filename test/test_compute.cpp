@@ -168,6 +168,63 @@ void main() {
 	return true;
 }
 
+// A readonly image is read by one dispatch after another wrote it: imageLoad and imageSize
+// through the read-only storage texture binding, which Vulkan binds as a sampled image.
+TEST_CASE(test_compute_readonly_image)
+{
+	if (!test_make_app(64, 64)) return true;
+	AppDestroyGuard app_guard;
+	const char* write_src = R"(
+layout (set = 1, binding = 0, rgba32f) uniform writeonly image2D u_out;
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	imageStore(u_out, p, vec4(float(p.x), float(p.y), float(p.x * 100 + p.y), 1.0));
+}
+)";
+	const char* read_src = R"(
+layout (set = 0, binding = 0, rgba32f) uniform readonly image2D u_src;
+layout (set = 1, binding = 0, rgba32f) uniform writeonly image2D u_out;
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(u_src);
+	vec4 v = imageLoad(u_src, size - 1 - p); // Mirrored, so a read of the wrong texel shows.
+	imageStore(u_out, p, vec4(v.xyz * 2.0, float(size.x * 100 + size.y)));
+}
+)";
+	CF_ComputeShader write = cf_make_compute_shader_from_source(write_src);
+	CF_ComputeShader read = cf_make_compute_shader_from_source(read_src);
+	REQUIRE(write.id);
+	REQUIRE(read.id);
+	CF_Canvas src = s_make_target(16, 8);
+	CF_Canvas out = s_make_target(16, 8);
+	CF_Material m = cf_make_material();
+	s_dispatch_image(write, m, cf_canvas_get_target(src), 2, 1, 1, NULL, 0, NULL, 0);
+	CF_ComputeDispatch d = cf_compute_dispatch_defaults(2, 1, 1);
+	CF_Texture ro = cf_canvas_get_target(src);
+	CF_Texture rw = cf_canvas_get_target(out);
+	d.ro_textures = &ro;
+	d.ro_texture_count = 1;
+	d.rw_textures = &rw;
+	d.rw_texture_count = 1;
+	cf_dispatch_compute(read, m, d);
+	float px[16 * 8 * 4];
+	REQUIRE(s_read(out, 16, 8, px));
+	for (int y = 0; y < 8; ++y) {
+		for (int x = 0; x < 16; ++x) {
+			int sx = 15 - x, sy = 7 - y;
+			REQUIRE(s_expect_texel(px, 16, x, y, sx * 2.0f, sy * 2.0f, (sx * 100 + sy) * 2.0f, 1608.0f));
+		}
+	}
+	cf_destroy_material(m);
+	cf_destroy_compute_shader(read);
+	cf_destroy_compute_shader(write);
+	cf_destroy_canvas(out);
+	cf_destroy_canvas(src);
+	return true;
+}
+
 TEST_CASE(test_compute_buffer_scatter)
 {
 	if (!test_make_app(64, 64)) return true;
@@ -552,10 +609,11 @@ TEST_CASE(test_compute_storage_format_support)
 		if (never) REQUIRE(!supported);
 	}
 
-	// What the query allows actually works: a written r16f/rg16f (Tier1 formats) reads back.
-	CF_PixelFormat tier1[] = { CF_PIXEL_FORMAT_R16_FLOAT, CF_PIXEL_FORMAT_R16G16_FLOAT };
-	const char* names[] = { "r16f", "rg16f" };
-	for (int i = 0; i < 2; ++i) {
+	// What the query allows actually works: a written r16f/rg16f/r8/rg8 (Tier1 formats) reads
+	// back, which also needs the bind group layout to name the shader's own format.
+	CF_PixelFormat tier1[] = { CF_PIXEL_FORMAT_R16_FLOAT, CF_PIXEL_FORMAT_R16G16_FLOAT, CF_PIXEL_FORMAT_R8_UNORM, CF_PIXEL_FORMAT_R8G8_UNORM };
+	const char* names[] = { "r16f", "rg16f", "r8", "rg8" };
+	for (int i = 0; i < 4; ++i) {
 		if (!cf_texture_supports_format(tier1[i], usage)) continue;
 		char src[512];
 		snprintf(src, sizeof(src),
@@ -579,8 +637,11 @@ TEST_CASE(test_compute_storage_format_support)
 		while (!cf_readback_ready(rb)) {}
 		cf_readback_data(rb, halves, (int)sizeof(halves));
 		cf_destroy_readback(rb);
-		REQUIRE(halves[0] == 0x3800); // 0.5
+		uint8_t* bytes = (uint8_t*)halves;
+		if (i == 0 || i == 1) REQUIRE(halves[0] == 0x3800); // 0.5
 		if (i == 1) REQUIRE(halves[1] == 0x3400); // 0.25
+		if (i == 2 || i == 3) REQUIRE(bytes[0] == 127 || bytes[0] == 128); // 0.5
+		if (i == 3) REQUIRE(bytes[1] == 63 || bytes[1] == 64); // 0.25
 		cf_destroy_material(m);
 		cf_destroy_canvas(c);
 		cf_destroy_compute_shader(cs);
@@ -745,6 +806,7 @@ TEST_SUITE(test_compute)
 {
 	RUN_TEST_CASE(test_compute_gles_runtime_handwritten);
 	RUN_TEST_CASE(test_compute_image_own_coord);
+	RUN_TEST_CASE(test_compute_readonly_image);
 	RUN_TEST_CASE(test_compute_buffer_scatter);
 	RUN_TEST_CASE(test_compute_buffer_uvec2_and_float);
 	RUN_TEST_CASE(test_compute_struct_buffer_read);

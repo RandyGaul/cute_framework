@@ -18,6 +18,7 @@ set(CF_TEST_SRCS
 	test_string.cpp
 	test_json.cpp
 	test_markups.cpp
+	test_matrix_constructors.cpp
 	test_draw_tiled.cpp
 	test_draw_z.cpp
 	test_atlas_uvs.cpp
