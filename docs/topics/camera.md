@@ -66,7 +66,7 @@ We can move coordinate system by calling [`cf_draw_translate`](../draw/function/
 
 ## Rotating
 
-We can rotate the coordinate system by calling [`cf_draw_rotate`](../draw/function/cf_draw_rotate.md). A positive parameter will rotate everything drawn thereafter clockwise by a number of radians.
+We can rotate the coordinate system by calling [`cf_draw_rotate`](../draw/function/cf_draw_rotate.md). A positive parameter will rotate everything drawn thereafter counter-clockwise by a number of radians.
 
 ## Scaling
 
@@ -109,7 +109,7 @@ cf_draw_translate(50,0);
 cf_draw_box(cf_make_aabb(cf_v2(-5,-5),cf_v2(5,5)),1,0.5);
 ```
 
-In the above example the box will be drawn rotated about the origin by 45 degrees clockwise, or, towards the bottom-right corner of the screen. However, if we flip the order of translate/rotate like so:
+In the above example the box will be drawn rotated about the origin by 45 degrees counter-clockwise, or, towards the top-right corner of the screen. However, if we flip the order of translate/rotate like so:
 
 ```cpp
 cf_draw_translate(50,0);

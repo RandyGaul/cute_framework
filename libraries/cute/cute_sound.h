@@ -1524,7 +1524,16 @@ static void cs_mix(int bytes_to_write)
 					}
 				}
 
-				if (samples_to_write <= 0) break;
+				if (samples_to_write <= 0) {
+					// Less than one output sample of input is left. A pitched sound advances
+					// by a fractional step, so it almost never lands on the last sample
+					// exactly: the at_end check above would never see it finish, and the
+					// instance would stay active (and in the playing list) forever.
+					if (!playing->looped) {
+						cs_stop_sound_internal(playing);
+					}
+					break;
+				}
 
 				// Gains at the start/end of this write, progressing over the full mix buffer.
 				float t0 = (float)write_offset / (float)samples_needed;
