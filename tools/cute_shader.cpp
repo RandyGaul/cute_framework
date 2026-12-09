@@ -42,6 +42,8 @@ static CF_PixelFormat s_pixel_format_from_spirv(int image_format)
 	case 6:  return CF_PIXEL_FORMAT_R32G32_FLOAT;
 	case 7:  return CF_PIXEL_FORMAT_R16G16_FLOAT;
 	case 9:  return CF_PIXEL_FORMAT_R16_FLOAT;
+	case 13: return CF_PIXEL_FORMAT_R8G8_UNORM;
+	case 15: return CF_PIXEL_FORMAT_R8_UNORM;
 	case 32: return CF_PIXEL_FORMAT_R8G8B8A8_UINT;
 	case 33: return CF_PIXEL_FORMAT_INVALID;
 	default: return CF_PIXEL_FORMAT_R8G8B8A8_UNORM;

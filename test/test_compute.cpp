@@ -552,10 +552,11 @@ TEST_CASE(test_compute_storage_format_support)
 		if (never) REQUIRE(!supported);
 	}
 
-	// What the query allows actually works: a written r16f/rg16f (Tier1 formats) reads back.
-	CF_PixelFormat tier1[] = { CF_PIXEL_FORMAT_R16_FLOAT, CF_PIXEL_FORMAT_R16G16_FLOAT };
-	const char* names[] = { "r16f", "rg16f" };
-	for (int i = 0; i < 2; ++i) {
+	// What the query allows actually works: a written r16f/rg16f/r8/rg8 (Tier1 formats) reads
+	// back, which also needs the bind group layout to name the shader's own format.
+	CF_PixelFormat tier1[] = { CF_PIXEL_FORMAT_R16_FLOAT, CF_PIXEL_FORMAT_R16G16_FLOAT, CF_PIXEL_FORMAT_R8_UNORM, CF_PIXEL_FORMAT_R8G8_UNORM };
+	const char* names[] = { "r16f", "rg16f", "r8", "rg8" };
+	for (int i = 0; i < 4; ++i) {
 		if (!cf_texture_supports_format(tier1[i], usage)) continue;
 		char src[512];
 		snprintf(src, sizeof(src),
@@ -579,8 +580,11 @@ TEST_CASE(test_compute_storage_format_support)
 		while (!cf_readback_ready(rb)) {}
 		cf_readback_data(rb, halves, (int)sizeof(halves));
 		cf_destroy_readback(rb);
-		REQUIRE(halves[0] == 0x3800); // 0.5
+		uint8_t* bytes = (uint8_t*)halves;
+		if (i == 0 || i == 1) REQUIRE(halves[0] == 0x3800); // 0.5
 		if (i == 1) REQUIRE(halves[1] == 0x3400); // 0.25
+		if (i == 2 || i == 3) REQUIRE(bytes[0] == 127 || bytes[0] == 128); // 0.5
+		if (i == 3) REQUIRE(bytes[1] == 63 || bytes[1] == 64); // 0.25
 		cf_destroy_material(m);
 		cf_destroy_canvas(c);
 		cf_destroy_compute_shader(cs);
