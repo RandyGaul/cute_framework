@@ -2245,7 +2245,7 @@ CF_API void CF_CALL cf_draw_scale_v2(CF_V2 scale);
  * @function cf_draw_rotate
  * @category draw
  * @brief    Rotates the current coordinate system.
- * @param    radians    The angle to rotate by.
+ * @param    radians    The angle to rotate by. A positive angle rotates everything drawn thereafter counter-clockwise.
  * @related  cf_draw_translate cf_draw_transform cf_draw_translate cf_draw_scale cf_draw_rotate cf_draw_TSR cf_draw_push cf_draw_pop
  */
 CF_API void CF_CALL cf_draw_rotate(float radians);
@@ -2254,6 +2254,7 @@ CF_API void CF_CALL cf_draw_rotate(float radians);
  * @function cf_draw_TSR
  * @category draw
  * @brief    Transforms the current coordinate system by a rotation, then a scale, then a translation.
+ * @remarks  A positive `radians` rotates counter-clockwise.
  * @related  cf_draw_TSR_absolute cf_draw_translate cf_draw_transform cf_draw_translate cf_draw_scale cf_draw_rotate cf_draw_TSR cf_draw_push cf_draw_pop
  */
 CF_API void CF_CALL cf_draw_TSR(CF_V2 position, CF_V2 scale, float radians);
