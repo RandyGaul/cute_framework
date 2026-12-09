@@ -1939,13 +1939,13 @@ CF_INLINE CF_M3x2 cf_mul_T_m32(CF_M3x2 a, CF_M3x2 b) { CF_M3x2 c; c.m = cf_mul_T
 	(dst).p.y   = _cf_axy * _cf_bpx + _cf_ayy * _cf_bpy + _cf_apy; \
 } while (0)
 
-// Build M3x2 from position + scale + radians.
+// Build M3x2 from position + scale + radians. Positive radians rotate counter-clockwise.
 #define CF_MAKE_TSR(dst, pos, scl, rad) do { \
 	float _cf_c = CF_COSF(rad), _cf_s = CF_SINF(rad); \
 	float _cf_sx = (scl).x, _cf_sy = (scl).y; \
 	(dst).m.x.x =  _cf_c * _cf_sx; \
-	(dst).m.x.y = -_cf_s * _cf_sx; \
-	(dst).m.y.x =  _cf_s * _cf_sy; \
+	(dst).m.x.y =  _cf_s * _cf_sx; \
+	(dst).m.y.x = -_cf_s * _cf_sy; \
 	(dst).m.y.y =  _cf_c * _cf_sy; \
 	(dst).p = (pos); \
 } while (0)
@@ -2432,17 +2432,19 @@ CF_INLINE CF_M3x2 cf_make_identity(void) { CF_M3x2 m; m.m.x = cf_v2(1, 0); m.m.y
  * @function cf_make_rotation
  * @category math
  * @brief    Returns a `CF_M3x2` that represents a rotation.
+ * @remarks  Positive `radians` rotate counter-clockwise.
  * @related  CF_M3x2 cf_mul_m32_v2 cf_mul_m32 cf_make_identity cf_make_translation cf_make_scale cf_make_scale_translation cf_make_rotation cf_make_transform_TSR cf_invert
  */
-CF_INLINE CF_M3x2 cf_make_rotation(float radians) { CF_SinCos sc = cf_sincos(radians); CF_M3x2 m; m.m.x = cf_v2(sc.c, -sc.s); m.m.y = cf_v2(sc.s, sc.c); m.p = cf_v2(0, 0); return m; }
+CF_INLINE CF_M3x2 cf_make_rotation(float radians) { CF_SinCos sc = cf_sincos(radians); CF_M3x2 m; m.m.x = cf_v2(sc.c, sc.s); m.m.y = cf_v2(-sc.s, sc.c); m.p = cf_v2(0, 0); return m; }
 
 /**
  * @function cf_make_transform_TSR
  * @category math
  * @brief    Returns a `CF_M3x2` that represents a translation + scale + rotation.
+ * @remarks  Positive `radians` rotate counter-clockwise.
  * @related  CF_M3x2 cf_mul_m32_v2 cf_mul_m32 cf_make_identity cf_make_translation cf_make_scale cf_make_scale_translation cf_make_rotation cf_make_transform_TSR cf_invert
  */
-CF_INLINE CF_M3x2 cf_make_transform_TSR(CF_V2 p, CF_V2 s, float radians) { CF_SinCos sc = cf_sincos(radians); CF_M3x2 m; m.m.x = cf_mul(cf_v2(sc.c, -sc.s), s.x); m.m.y = cf_mul(cf_v2(sc.s, sc.c), s.y); m.p = p; return m; }
+CF_INLINE CF_M3x2 cf_make_transform_TSR(CF_V2 p, CF_V2 s, float radians) { CF_SinCos sc = cf_sincos(radians); CF_M3x2 m; m.m.x = cf_mul(cf_v2(sc.c, sc.s), s.x); m.m.y = cf_mul(cf_v2(-sc.s, sc.c), s.y); m.p = p; return m; }
 
 /**
  * @function cf_invert

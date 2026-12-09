@@ -28,7 +28,7 @@ static void draw_text_arc(const char* text, v2 center, float radius, float cente
 {
 	float total = text_width(text);
 	float a = center_angle + (total * 0.5f) / radius;
-	float ascent = text_height("X"); // Baseline sits on the arc; glyph tops lean inward.
+	float ascent = text_height("X"); // Baseline sits on the arc; glyph tops point outward.
 	const char* p = text;
 	while (*p) {
 		int cp;
