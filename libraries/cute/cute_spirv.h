@@ -1111,6 +1111,10 @@ typedef struct cspv_ctx
 	cspv_symbol* cur_func;
 	uint32_t cur_func_id;
 	CK_DYNA uint32_t* calls; // Caller and callee function ids, in pairs, of every user function call.
+	CK_DYNA cspv_param* tmp_params;
+	CK_DYNA cspv_type** tmp_param_types;
+	CK_DYNA int* tmp_param_quals;
+	CK_DYNA uint32_t* tmp_param_ids;
 	bool func_has_return; // Current function contains at least one return statement.
 	bool block_terminated;
 	uint32_t break_target;
@@ -5544,11 +5548,9 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	if (proto) cspv_check_redeclaration(ctx, proto, ret, params, line);
 
 	// Collect param types and qualifiers.
-	CK_DYNA cspv_type** param_types = NULL;
-	CK_DYNA int* param_quals = NULL;
 	for (int i = 0; i < (int)asize(params); i++) {
-		apush(param_types, params[i].type);
-		apush(param_quals, params[i].qual);
+		apush(ctx->tmp_param_types, params[i].type);
+		apush(ctx->tmp_param_quals, params[i].qual);
 	}
 
 	uint32_t fid = proto ? proto->id : cspv_new_id(ctx);
@@ -5559,9 +5561,8 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	cspv_name_id(ctx, fid, name);
 
 	// Allocate parameter value ids.
-	CK_DYNA uint32_t* param_ids = NULL;
 	for (int i = 0; i < (int)asize(params); i++) {
-		apush(param_ids, cspv_new_id(ctx));
+		apush(ctx->tmp_param_ids, cspv_new_id(ctx));
 	}
 
 	// Generate the body into fresh buffers.
@@ -5584,14 +5585,14 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	// variable. `out`/`inout` parameters are already Function-storage pointers.
 	for (int i = 0; i < (int)asize(params); i++) {
 		if (params[i].qual) {
-			cspv_name_id(ctx, param_ids[i], params[i].name);
-			cspv_add_symbol(ctx, params[i].name, CSPV_SYM_VAR, params[i].type, param_ids[i], CSpvStorageFunction, line);
+			cspv_name_id(ctx, ctx->tmp_param_ids[i], params[i].name);
+			cspv_add_symbol(ctx, params[i].name, CSPV_SYM_VAR, params[i].type, ctx->tmp_param_ids[i], CSpvStorageFunction, line);
 			continue;
 		}
 		uint32_t var = cspv_new_id(ctx);
 		uint32_t ptr_tid = cspv_ptr_type_id(ctx, params[i].type, CSpvStorageFunction);
 		cspv_emit3(&ctx->local_vars, CSpvOpVariable, ptr_tid, var, CSpvStorageFunction);
-		cspv_emit2(&ctx->body, CSpvOpStore, var, param_ids[i]);
+		cspv_emit2(&ctx->body, CSpvOpStore, var, ctx->tmp_param_ids[i]);
 		cspv_name_id(ctx, var, params[i].name);
 		cspv_add_symbol(ctx, params[i].name, CSPV_SYM_VAR, params[i].type, var, CSpvStorageFunction, line);
 	}
@@ -5616,7 +5617,7 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	for (int i = 0; i < (int)asize(params); i++) {
 		uint32_t param_tid = params[i].qual ? cspv_ptr_type_id(ctx, params[i].type, CSpvStorageFunction)
 		                                    : cspv_type_id(ctx, params[i].type);
-		cspv_emit2(&ctx->funcs, CSpvOpFunctionParameter, param_tid, param_ids[i]);
+		cspv_emit2(&ctx->funcs, CSpvOpFunctionParameter, param_tid, ctx->tmp_param_ids[i]);
 	}
 	cspv_emit1(&ctx->funcs, CSpvOpLabel, cspv_new_id(ctx));
 	for (int i = 0; i < (int)asize(ctx->local_vars); i++) apush(ctx->funcs, ctx->local_vars[i]);
@@ -5636,8 +5637,8 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	if (proto) {
 		proto->prototype = false;
 		proto->line = line;
-		afree(param_types);
-		afree(param_quals);
+		afree(ctx->tmp_param_types);
+		afree(ctx->tmp_param_quals);
 	} else {
 		cspv_symbol* sym = (cspv_symbol*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_symbol));
 		memset(sym, 0, sizeof(*sym));
@@ -5645,8 +5646,10 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 		sym->name = name;
 		sym->type = ret;
 		sym->id = fid;
-		sym->params = param_types;
-		sym->param_quals = param_quals;
+		sym->params = ctx->tmp_param_types;
+		sym->param_quals = ctx->tmp_param_quals;
+		ctx->tmp_param_types = NULL;
+		ctx->tmp_param_quals = NULL;
 		sym->next_overload = head;
 		sym->line = line;
 		map_set(ctx->functions, (uint64_t)(uintptr_t)name, sym);
@@ -5656,7 +5659,7 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 		if (ret != ctx->t_void || asize(params) != 0) cspv_errorf(ctx, line, "main must be 'void main()'");
 		ctx->entry_func_id = fid;
 	}
-	afree(param_ids);
+	afree(ctx->tmp_param_ids);
 
 	{
 		int n = (int)asize(params);
@@ -6549,7 +6552,6 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 		}
 		if (is_const) cspv_errorf(ctx, line, "'const' is not valid on a function");
 		cspv_expect_punct(ctx, '(');
-		CK_DYNA cspv_param* params = NULL;
 		if (!cspv_is_punct(ctx, ')')) {
 			// `void` as an empty parameter list.
 			if (cspv_is_ident(ctx, g_cspv_kw.kw_void) && cspv_peek(ctx, 1)->kind == CSPV_TOK_PUNCT && cspv_peek(ctx, 1)->punct == ')') {
@@ -6565,27 +6567,27 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 					p.type = cspv_parse_array_suffix(ctx, p.type); // `vec2[8] v` form.
 					p.name = ctx->tok.kind == CSPV_TOK_IDENT ? cspv_expect_any_ident(ctx) : NULL;
 					p.type = cspv_parse_array_suffix(ctx, p.type); // `vec2 v[8]` form.
-					apush(params, p);
+					apush(ctx->tmp_params, p);
 				} while (cspv_accept_punct(ctx, ','));
 			}
 		}
 		cspv_expect_punct(ctx, ')');
 		if (cspv_accept_punct(ctx, ';')) {
-			cspv_declare_function(ctx, ret, name, params, line);
-			afree(params);
+			cspv_declare_function(ctx, ret, name, ctx->tmp_params, line);
+			afree(ctx->tmp_params);
 			continue;
 		}
 		// An unnamed parameter of a definition (it goes unused) still needs a name in every
 		// output language.
-		for (int i = 0; i < (int)asize(params); i++) {
-			if (params[i].name) continue;
+		for (int i = 0; i < (int)asize(ctx->tmp_params); i++) {
+			if (ctx->tmp_params[i].name) continue;
 			char unnamed[32];
 			snprintf(unnamed, sizeof(unnamed), "cf_param%d", i);
-			params[i].name = sintern(unnamed);
+			ctx->tmp_params[i].name = sintern(unnamed);
 		}
 		cspv_stmt* body = cspv_parse_block(ctx);
-		cspv_gen_function(ctx, ret, name, params, body, line);
-		afree(params);
+		cspv_gen_function(ctx, ret, name, ctx->tmp_params, body, line);
+		afree(ctx->tmp_params);
 	}
 }
 
@@ -14425,6 +14427,10 @@ static void cspv_cleanup(cspv_ctx* ctx)
 	afree(ctx->local_vars);
 	afree(ctx->interface_ids);
 	afree(ctx->calls);
+	afree(ctx->tmp_params);
+	afree(ctx->tmp_param_types);
+	afree(ctx->tmp_param_quals);
+	afree(ctx->tmp_param_ids);
 	map_free(ctx->type_ids);
 	map_free(ctx->ptr_type_ids);
 	map_free(ctx->sampler_image_tids);
