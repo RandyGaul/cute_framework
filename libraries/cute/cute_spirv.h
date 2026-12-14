@@ -169,6 +169,11 @@
 		                  with literal operands on HLSL and a field of 0 bits on
 		                  MSL, matrix * bool is an error again, and an MSL atomic
 		                  temporary no longer breaks a switch case.
+		1.16 (12/13/2026) A compile that fails no longer leaks: the preprocessor's
+		                  state and the scratch of half-built functions, calls,
+		                  constructors and blocks belong to the context or its
+		                  arena, so the error longjmp strands nothing. A redefined
+		                  or #undef'd function-like macro frees its parameter list.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -1049,6 +1054,7 @@ typedef struct cspv_ctx
 	CK_DYNA const char** files;
 	int file_index;
 	CK_SDYNA char* pp_text; // Preprocessed source (owned; freed in cleanup).
+	struct cspv_pp* pp;     // The preprocessor, while it runs.
 
 	// Canonical types.
 	cspv_type* t_void;
@@ -1115,6 +1121,11 @@ typedef struct cspv_ctx
 	CK_DYNA cspv_type** tmp_param_types;
 	CK_DYNA int* tmp_param_quals;
 	CK_DYNA uint32_t* tmp_param_ids;
+	CK_DYNA cspv_type** tmp_member_types; // The block being declared, in cspv_gen_uniform_block.
+	CK_DYNA const char** tmp_member_names;
+	CK_DYNA int* tmp_member_lines;
+	CK_DYNA uint32_t* outer_body;         // ctx->body and local_vars from before the function being generated.
+	CK_DYNA uint32_t* outer_local_vars;
 	bool func_has_return; // Current function contains at least one return statement.
 	bool block_terminated;
 	uint32_t break_target;
@@ -1156,7 +1167,7 @@ typedef struct cspv_ctx
 // right file across #includes: encoded = file_index * 1000000 + line.
 #define CSPV_LINE(ctx, raw_line) ((ctx)->file_index * 1000000 + (raw_line))
 
-static void cspv_errorf(cspv_ctx* ctx, int line, const char* fmt, ...)
+static void cspv_set_error(cspv_ctx* ctx, int line, const char* fmt, va_list args)
 {
 	int file_index = line / 1000000;
 	line %= 1000000;
@@ -1164,11 +1175,19 @@ static void cspv_errorf(cspv_ctx* ctx, int line, const char* fmt, ...)
 	if (ctx->files && file_index < (int)asize(ctx->files)) file = ctx->files[file_index];
 
 	CK_SDYNA char* msg = sfmake("%s:%d: error: ", file, line);
+	svfmt_append(msg, fmt, args);
+	ctx->error = msg; // Handed to the caller via CSPV_Result (freed by cspv_free).
+}
+
+// The longjmp skips every free between here and cspv_compile_ex, so no local variable may
+// own an allocation across a call that can fail. The context owns those (cspv_cleanup frees
+// them), or they come from the arena.
+static void cspv_errorf(cspv_ctx* ctx, int line, const char* fmt, ...)
+{
 	va_list args;
 	va_start(args, fmt);
-	svfmt_append(msg, fmt, args);
+	cspv_set_error(ctx, line, fmt, args);
 	va_end(args);
-	ctx->error = msg; // Handed to the caller via CSPV_Result (freed by cspv_free).
 	longjmp(ctx->jmp, 1);
 }
 
@@ -1461,22 +1480,56 @@ typedef struct cspv_pp
 	cspv_ctx* ctx;
 	CK_MAP(cspv_macro*) macros;
 	CK_MAP(int) included;              // Interned path -> 1.
+	CK_DYNA cspv_macro** all_macros;   // Every macro ever defined, for their param arrays.
 	CK_DYNA cspv_pp_cond* conds;
 	CK_DYNA const char** expanding;    // Macro names currently being expanded.
+	CK_DYNA char** tmp;                // Scratch strings in use, a stack. See cspv_pp_tmp.
 	const CSPV_Options* opts;
 	CK_SDYNA char* out;
 	int line;                          // Current line in the current file (for errors).
 } cspv_pp;
 
+// The preprocessor lives on the context, and owns every allocation it makes, so that an
+// error (a longjmp out of any depth) leaks nothing: cspv_cleanup frees it.
+static void cspv_pp_free(cspv_pp* pp)
+{
+	if (!pp) return;
+	for (int i = 0; i < (int)asize(pp->all_macros); i++) afree(pp->all_macros[i]->params);
+	for (int i = 0; i < (int)asize(pp->tmp); i++) sfree(pp->tmp[i]);
+	afree(pp->all_macros);
+	afree(pp->tmp);
+	map_free(pp->macros);
+	map_free(pp->included);
+	afree(pp->conds);
+	afree(pp->expanding);
+	sfree(pp->out);
+}
+
+// Scratch strings are slots of pp->tmp rather than locals: a local string is lost when an
+// error unwinds past it. `s` (or a new empty string) becomes the top slot; returns its index.
+// Slots are addressed by index since nested pushes move the stack.
+static int cspv_pp_tmp(cspv_pp* pp, char* s)
+{
+	apush(pp->tmp, s ? s : smake(""));
+	return (int)asize(pp->tmp) - 1;
+}
+
+// Frees the scratch strings from `slot` up.
+static void cspv_pp_tmp_pop(cspv_pp* pp, int slot)
+{
+	while ((int)asize(pp->tmp) > slot) {
+		char* s = apop(pp->tmp);
+		sfree(s);
+	}
+}
+
 static void cspv_pp_error(cspv_pp* pp, const char* fmt, ...)
 {
-	CK_SDYNA char* msg = NULL;
 	va_list args;
 	va_start(args, fmt);
-	svfmt(msg, fmt, args);
+	cspv_set_error(pp->ctx, CSPV_LINE(pp->ctx, pp->line), fmt, args);
 	va_end(args);
-	// cspv_errorf longjmps; msg intentionally leaks into the abandoned compile.
-	cspv_errorf(pp->ctx, CSPV_LINE(pp->ctx, pp->line), "%s", msg);
+	longjmp(pp->ctx->jmp, 1);
 }
 
 static bool cspv_pp_active(cspv_pp* pp)
@@ -1529,7 +1582,7 @@ static void cspv_pp_marker(cspv_pp* pp, int line, int file_index)
 	sfmt_append(pp->out, "\n#l %d %d\n", line, file_index);
 }
 
-// Expand macros in [start, end) into pp->out (or a returned string). When
+// Expand macros in [start, end) into a returned string, which the caller frees. When
 // protect_defined is set, `defined(X)` / `defined X` pass through unexpanded.
 static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* end, bool protect_defined);
 
@@ -1551,7 +1604,7 @@ static bool cspv_pp_is_expanding(cspv_pp* pp, const char* name)
 
 static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* end, bool protect_defined)
 {
-	char* out = smake("");
+	int out = cspv_pp_tmp(pp, NULL);
 	const char* p = start;
 	while (p < end) {
 		char c = *p;
@@ -1562,22 +1615,22 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 
 			if (protect_defined && name == g_cspv_pp_kw.kw_defined) {
 				// Copy `defined(X)` or `defined X` verbatim.
-				sappend(out, "defined");
+				sappend(pp->tmp[out], "defined");
 				const char* q = p;
 				while (q < end && (*q == ' ' || *q == '\t')) q++;
 				if (q < end && *q == '(') {
-					while (p < end && *p != ')') spush(out, *p++);
-					if (p < end) spush(out, *p++); // ')'
+					while (p < end && *p != ')') spush(pp->tmp[out], *p++);
+					if (p < end) spush(pp->tmp[out], *p++); // ')'
 				} else {
-					while (p < end && (*p == ' ' || *p == '\t')) spush(out, *p++);
-					while (p < end && cspv_is_ident_char(*p)) spush(out, *p++);
+					while (p < end && (*p == ' ' || *p == '\t')) spush(pp->tmp[out], *p++);
+					while (p < end && cspv_is_ident_char(*p)) spush(pp->tmp[out], *p++);
 				}
 				continue;
 			}
 
 			cspv_macro* m = map_get(pp->macros, (uint64_t)(uintptr_t)name);
 			if (!m || cspv_pp_is_expanding(pp, name)) {
-				sappend_range(out, id_start, p);
+				sappend_range(pp->tmp[out], id_start, p);
 				continue;
 			}
 
@@ -1585,7 +1638,7 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 				apush(pp->expanding, name);
 				char* body = cspv_pp_expand_range(pp, m->body, m->body + strlen(m->body), protect_defined);
 				apop(pp->expanding);
-				sappend(out, body);
+				sappend(pp->tmp[out], body);
 				sfree(body);
 				continue;
 			}
@@ -1594,7 +1647,7 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 			const char* q = p;
 			while (q < end && (*q == ' ' || *q == '\t' || *q == '\n')) q++;
 			if (q >= end || *q != '(') {
-				sappend_range(out, id_start, p);
+				sappend_range(pp->tmp[out], id_start, p);
 				continue;
 			}
 			q++; // '('
@@ -1602,37 +1655,36 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 			// Collect raw arguments at paren depth 0, splitting on top-level commas.
 			// The caller has already gathered any following lines the argument list
 			// needs, so running out of text here means the list is truly unclosed.
-			CK_DYNA char** args = NULL;
-			char* cur = smake("");
+			int args = (int)asize(pp->tmp); // The arguments are the scratch slots from here up.
+			int cur = cspv_pp_tmp(pp, NULL);
 			int depth = 0;
 			bool closed = false;
 			while (q < end) {
 				char a = *q;
-				if (a == '(') { depth++; spush(cur, a); q++; }
+				if (a == '(') { depth++; spush(pp->tmp[cur], a); q++; }
 				else if (a == ')') {
 					if (depth == 0) { q++; closed = true; break; }
 					depth--;
-					spush(cur, a);
+					spush(pp->tmp[cur], a);
 					q++;
 				} else if (a == ',' && depth == 0) {
-					apush(args, cur);
-					cur = smake("");
+					cur = cspv_pp_tmp(pp, NULL);
 					q++;
 				} else {
-					spush(cur, a);
+					spush(pp->tmp[cur], a);
 					q++;
 				}
 			}
-			apush(args, cur);
+			int num_args = (int)asize(pp->tmp) - args;
 			p = q;
 			if (!closed) cspv_pp_error(pp, "unterminated argument list invoking macro '%s'", name);
 
-			if ((int)asize(args) != (int)asize(m->params) && !(asize(m->params) == 0 && asize(args) == 1 && slen(args[0]) == 0)) {
-				cspv_pp_error(pp, "macro '%s' expects %d argument(s), got %d", name, (int)asize(m->params), (int)asize(args));
+			if (num_args != (int)asize(m->params) && !(asize(m->params) == 0 && num_args == 1 && slen(pp->tmp[args]) == 0)) {
+				cspv_pp_error(pp, "macro '%s' expects %d argument(s), got %d", name, (int)asize(m->params), num_args);
 			}
 
 			// Substitute parameters (raw), then rescan-expand the result.
-			char* subst = smake("");
+			int subst = cspv_pp_tmp(pp, NULL);
 			const char* b = m->body;
 			const char* bend = m->body + strlen(m->body);
 			while (b < bend) {
@@ -1644,21 +1696,19 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 					for (int i = 0; i < (int)asize(m->params); i++) {
 						if (m->params[i] == bn) { param_index = i; break; }
 					}
-					if (param_index >= 0) sappend(subst, args[param_index]);
-					else sappend_range(subst, is, b);
+					if (param_index >= 0) sappend(pp->tmp[subst], pp->tmp[args + param_index]);
+					else sappend_range(pp->tmp[subst], is, b);
 				} else {
-					spush(subst, *b++);
+					spush(pp->tmp[subst], *b++);
 				}
 			}
 
 			apush(pp->expanding, name);
-			char* expanded = cspv_pp_expand_range(pp, subst, subst + slen(subst), protect_defined);
+			char* expanded = cspv_pp_expand_range(pp, pp->tmp[subst], pp->tmp[subst] + slen(pp->tmp[subst]), protect_defined);
 			apop(pp->expanding);
-			sappend(out, expanded);
+			sappend(pp->tmp[out], expanded);
 			sfree(expanded);
-			sfree(subst);
-			for (int i = 0; i < (int)asize(args); i++) sfree(args[i]);
-			afree(args);
+			cspv_pp_tmp_pop(pp, args);
 			continue;
 		}
 
@@ -1670,14 +1720,17 @@ static char* cspv_pp_expand_range(cspv_pp* pp, const char* start, const char* en
 			       ((*p == '+' || *p == '-') && (p[-1] == 'e' || p[-1] == 'E')))) {
 				p++;
 			}
-			sappend_range(out, ns, p);
+			sappend_range(pp->tmp[out], ns, p);
 			continue;
 		}
 
-		spush(out, c);
+		spush(pp->tmp[out], c);
 		p++;
 	}
-	return out;
+	char* result = pp->tmp[out];
+	pp->tmp[out] = NULL;
+	cspv_pp_tmp_pop(pp, out);
+	return result;
 }
 
 // Does this text end in the middle of a function-like macro invocation? Source lines
@@ -1874,12 +1927,12 @@ static long long cspv_ppx_ternary(cspv_pp_expr* x)
 
 static long long cspv_pp_eval(cspv_pp* pp, const char* start, const char* end)
 {
-	char* expanded = cspv_pp_expand_range(pp, start, end, true);
+	int expanded = cspv_pp_tmp(pp, cspv_pp_expand_range(pp, start, end, true));
 	cspv_pp_expr x;
 	x.pp = pp;
-	x.p = expanded;
+	x.p = pp->tmp[expanded];
 	long long v = cspv_ppx_ternary(&x);
-	sfree(expanded);
+	cspv_pp_tmp_pop(pp, expanded);
 	return v;
 }
 
@@ -1898,6 +1951,7 @@ static void cspv_pp_define(cspv_pp* pp, const char* text, const char* end)
 	cspv_macro* m = (cspv_macro*)cspv_arena_alloc(&pp->ctx->arena, sizeof(cspv_macro));
 	memset(m, 0, sizeof(*m));
 	m->name = name;
+	apush(pp->all_macros, m);
 
 	if (p < end && *p == '(') {
 		// Function-like (no space between name and paren).
@@ -1978,22 +2032,22 @@ static void cspv_pp_process_file(cspv_pp* pp, const char* raw_source, int file_i
 		// Build one logical line (join backslash-newline continuations).
 		const char* line_start = p;
 		int start_line = pp->line;
-		CK_SDYNA char* joined = NULL;
+		int joined = -1; // Scratch slot of the joined line, when the logical line spans several.
 		const char* line_end;
 		for (;;) {
 			line_end = line_start;
 			while (*line_end && *line_end != '\n') line_end++;
 			bool continued = line_end > line_start && line_end[-1] == '\\';
-			if (continued || joined) {
-				if (!joined) joined = smake("");
-				sappend_range(joined, line_start, continued ? line_end - 1 : line_end);
+			if (continued || joined >= 0) {
+				if (joined < 0) joined = cspv_pp_tmp(pp, NULL);
+				sappend_range(pp->tmp[joined], line_start, continued ? line_end - 1 : line_end);
 			}
 			if (!continued) break;
 			pp->line++;
 			line_start = *line_end ? line_end + 1 : line_end;
 		}
-		const char* ls = joined ? joined : line_start;
-		const char* le = joined ? joined + slen(joined) : line_end;
+		const char* ls = joined >= 0 ? pp->tmp[joined] : line_start;
+		const char* le = joined >= 0 ? pp->tmp[joined] + slen(pp->tmp[joined]) : line_end;
 
 		// Directive?
 		const char* q = ls;
@@ -2017,25 +2071,25 @@ static void cspv_pp_process_file(cspv_pp* pp, const char* raw_source, int file_i
 				// the expander report the unterminated invocation.
 				if (pending == CSPV_PP_WANT_PAREN && *peek != '(') break;
 				if (*peek == '#') break;
-				if (!joined) {
-					joined = smake("");
-					sappend_range(joined, ls, le);
+				if (joined < 0) {
+					joined = cspv_pp_tmp(pp, NULL);
+					sappend_range(pp->tmp[joined], ls, le);
 				}
-				spush(joined, ' '); // Argument whitespace, standing in for the newline.
+				spush(pp->tmp[joined], ' '); // Argument whitespace, standing in for the newline.
 				// Absorb one more physical line — plus any backslash continuations it
 				// carries, spliced with nothing just as the join loop above does.
 				for (;;) {
 					const char* next_end = next;
 					while (*next_end && *next_end != '\n') next_end++;
 					bool continued = next_end > next && next_end[-1] == '\\';
-					sappend_range(joined, next, continued ? next_end - 1 : next_end);
+					sappend_range(pp->tmp[joined], next, continued ? next_end - 1 : next_end);
 					line_end = next_end;
 					if (!continued || !*line_end) break;
 					pp->line++;
 					next = line_end + 1;
 				}
-				ls = joined;
-				le = joined + slen(joined);
+				ls = pp->tmp[joined];
+				le = pp->tmp[joined] + slen(pp->tmp[joined]);
 				pp->line++;
 			}
 		}
@@ -2117,8 +2171,8 @@ static void cspv_pp_process_file(cspv_pp* pp, const char* raw_source, int file_i
 			sappend(pp->out, "\n");
 		}
 
-		if (joined) {
-			sfree(joined);
+		if (joined >= 0) {
+			cspv_pp_tmp_pop(pp, joined);
 			// Continuations consumed extra physical lines; resync the lexer.
 			cspv_pp_marker(pp, pp->line + 1, file_index);
 		}
@@ -2138,11 +2192,12 @@ static char* cspv_preprocess(cspv_ctx* ctx, const char* source, const CSPV_Optio
 {
 	cspv_pp_init_keywords();
 
-	cspv_pp pp;
-	memset(&pp, 0, sizeof(pp));
-	pp.ctx = ctx;
-	pp.opts = opts;
-	pp.out = smake("");
+	cspv_pp* pp = (cspv_pp*)cspv_arena_alloc(&ctx->arena, sizeof(cspv_pp));
+	memset(pp, 0, sizeof(*pp));
+	ctx->pp = pp;
+	pp->ctx = ctx;
+	pp->opts = opts;
+	pp->out = smake("");
 
 	apush(ctx->files, "shader");
 
@@ -2152,23 +2207,19 @@ static char* cspv_preprocess(cspv_ctx* ctx, const char* source, const CSPV_Optio
 			memset(m, 0, sizeof(*m));
 			m->name = sintern(opts->defines[i].name);
 			m->body = opts->defines[i].value ? cspv_arena_strndup(&ctx->arena, opts->defines[i].value, strlen(opts->defines[i].value)) : "";
-			map_set(pp.macros, (uint64_t)(uintptr_t)m->name, m);
+			map_set(pp->macros, (uint64_t)(uintptr_t)m->name, m);
 		}
 	}
 
-	cspv_pp_process_file(&pp, source, 0);
+	cspv_pp_process_file(pp, source, 0);
 
-	// Free macro param arrays (macros themselves live in the arena).
-	for (int i = 0; i < (int)map_size(pp.macros); i++) {
-		afree(map_val(pp.macros, i)->params);
-	}
-	map_free(pp.macros);
-	map_free(pp.included);
-	afree(pp.conds);
-	afree(pp.expanding);
+	char* out = pp->out;
+	pp->out = NULL;
+	cspv_pp_free(pp);
+	ctx->pp = NULL;
 
 	ctx->file_index = 0;
-	return pp.out;
+	return out;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2178,6 +2229,10 @@ static uint32_t cspv_new_id(cspv_ctx* ctx)
 {
 	return ctx->next_id++;
 }
+
+// Scratch of a known size comes from the arena: there is nothing to free, so an error
+// while it is in use leaks nothing.
+#define CSPV_SCRATCH(ctx, T, count) ((T*)cspv_arena_alloc(&(ctx)->arena, sizeof(T) * (size_t)(count)))
 
 // Append one instruction to a section buffer. `words` are the operand words after the
 // opcode word; the opcode word (word count << 16 | opcode) is computed here.
@@ -2268,13 +2323,13 @@ static uint32_t cspv_type_id(cspv_ctx* ctx, cspv_type* type)
 		uint32_t len = cspv_const_scalar(ctx, ctx->t_uint, (uint32_t)type->cols);
 		cspv_emit3(&ctx->globals, CSpvOpTypeArray, id, elem, len);
 	} else if (type->kind == CSPV_T_STRUCT) {
-		CK_DYNA uint32_t* w = NULL;
-		apush(w, id);
+		uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 1 + asize(type->field_types));
+		int n = 0;
+		w[n++] = id;
 		for (int i = 0; i < (int)asize(type->field_types); i++) {
-			apush(w, cspv_type_id(ctx, type->field_types[i]));
+			w[n++] = cspv_type_id(ctx, type->field_types[i]);
 		}
-		cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, (int)asize(w));
-		afree(w);
+		cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, n);
 		cspv_name_id(ctx, id, type->name);
 	} else if (type->kind == CSPV_T_MAT) {
 		cspv_type* colv = ctx->t_vec[type->rows - 2];
@@ -2419,10 +2474,11 @@ static uint32_t cspv_load(cspv_ctx* ctx, cspv_value* v)
 	// OpCopyLogical). Load field-by-field and reconstruct.
 	if (v->kind == CSPV_V_PTR && v->layout_tid && v->type->kind == CSPV_T_STRUCT) {
 		cspv_type* st = v->type;
-		CK_DYNA uint32_t* w = NULL;
+		uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 2 + asize(st->field_types));
+		int n = 0;
 		uint32_t result = cspv_new_id(ctx);
-		apush(w, cspv_type_id(ctx, st));
-		apush(w, result);
+		w[n++] = cspv_type_id(ctx, st);
+		w[n++] = result;
 		for (int i = 0; i < (int)asize(st->field_types); i++) {
 			cspv_type* ft = st->field_types[i];
 			if (!cspv_is_scalar(ft) && !cspv_is_vector(ft)) {
@@ -2432,10 +2488,9 @@ static uint32_t cspv_load(cspv_ctx* ctx, cspv_value* v)
 			cspv_emit4(&ctx->body, CSpvOpAccessChain, cspv_ptr_type_id(ctx, ft, v->storage), fptr, v->id, cspv_const_int(ctx, i));
 			uint32_t fval = cspv_new_id(ctx);
 			cspv_emit3(&ctx->body, CSpvOpLoad, cspv_type_id(ctx, ft), fval, fptr);
-			apush(w, fval);
+			w[n++] = fval;
 		}
-		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, (int)asize(w));
-		afree(w);
+		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, n);
 		return result;
 	}
 	uint32_t loaded = cspv_new_id(ctx);
@@ -3513,21 +3568,17 @@ static void cspv_balance(cspv_ctx* ctx, int line, uint32_t* a_id, cspv_type** a_
 	*b_type = bt;
 }
 
-// Generate an expression into discarded scratch buffers just to learn its type.
-// The instructions never reach the module; ids allocated during the dry run are
-// simply wasted (harmless).
+// Generate an expression just to learn its type, then drop what it emitted. The
+// instructions never reach the module; ids allocated during the dry run are simply
+// wasted (harmless).
 static cspv_type* cspv_dry_run_type(cspv_ctx* ctx, cspv_expr* e)
 {
-	CK_DYNA uint32_t* saved_body = ctx->body;
-	CK_DYNA uint32_t* saved_locals = ctx->local_vars;
+	int body_size = (int)asize(ctx->body);
+	int locals_size = (int)asize(ctx->local_vars);
 	bool saved_terminated = ctx->block_terminated;
-	ctx->body = NULL;
-	ctx->local_vars = NULL;
 	cspv_value v = cspv_gen_expr(ctx, e);
-	afree(ctx->body);
-	afree(ctx->local_vars);
-	ctx->body = saved_body;
-	ctx->local_vars = saved_locals;
+	if (ctx->body) asetlen(ctx->body, body_size);
+	if (ctx->local_vars) asetlen(ctx->local_vars, locals_size);
 	ctx->block_terminated = saved_terminated;
 	return v.type;
 }
@@ -3972,15 +4023,15 @@ static cspv_value cspv_gen_constructor(cspv_ctx* ctx, cspv_expr* e, cspv_type* t
 		if (argc != (int)asize(type->field_types)) {
 			cspv_errorf(ctx, e->line, "'%s' constructor requires %d argument(s), got %d", type->name, (int)asize(type->field_types), argc);
 		}
-		CK_DYNA uint32_t* w = NULL;
-		apush(w, cspv_type_id(ctx, type));
+		uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 2 + argc);
+		int n = 0;
+		w[n++] = cspv_type_id(ctx, type);
 		uint32_t result = cspv_new_id(ctx);
-		apush(w, result);
+		w[n++] = result;
 		for (int i = 0; i < argc; i++) {
-			apush(w, cspv_gen_rvalue_as(ctx, e->u.call.args[i], type->field_types[i]));
+			w[n++] = cspv_gen_rvalue_as(ctx, e->u.call.args[i], type->field_types[i]);
 		}
-		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, (int)asize(w));
-		afree(w);
+		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, n);
 		return cspv_rvalue(type, result);
 	}
 
@@ -4726,15 +4777,15 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 		if (argc != len) cspv_errorf(ctx, e->line, "array constructor expects %d element(s), got %d", len, argc);
 		if (len <= 0) cspv_errorf(ctx, e->line, "array constructor requires at least one element");
 		cspv_type* at = cspv_array_type(ctx, elem, len);
-		CK_DYNA uint32_t* w = NULL;
-		apush(w, cspv_type_id(ctx, at));
+		uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 2 + argc);
+		int n = 0;
+		w[n++] = cspv_type_id(ctx, at);
 		uint32_t result = cspv_new_id(ctx);
-		apush(w, result);
+		w[n++] = result;
 		for (int i = 0; i < argc; i++) {
-			apush(w, cspv_gen_rvalue_as(ctx, e->u.call.args[i], elem));
+			w[n++] = cspv_gen_rvalue_as(ctx, e->u.call.args[i], elem);
 		}
-		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, (int)asize(w));
-		afree(w);
+		cspv_emit(&ctx->body, CSpvOpCompositeConstruct, w, n);
 		return cspv_rvalue(at, result);
 	}
 
@@ -4750,9 +4801,9 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 		cspv_symbol* convertible = NULL;
 
 		// Evaluate args once, keeping lvalues (needed for out/inout).
-		CK_DYNA cspv_value* vals = NULL;
+		cspv_value* vals = CSPV_SCRATCH(ctx, cspv_value, argc);
 		for (int i = 0; i < argc; i++) {
-			apush(vals, cspv_gen_expr(ctx, e->u.call.args[i]));
+			vals[i] = cspv_gen_expr(ctx, e->u.call.args[i]);
 		}
 
 		for (cspv_symbol* o = fn; o; o = o->next_overload) {
@@ -4770,17 +4821,15 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 			if (all_conv && !convertible) convertible = o;
 		}
 		cspv_symbol* chosen = exact ? exact : convertible;
-		if (!chosen) {
-			afree(vals);
-			cspv_errorf(ctx, e->line, "no matching overload for '%s'", name);
-		}
+		if (!chosen) cspv_errorf(ctx, e->line, "no matching overload for '%s'", name);
 		apush(ctx->calls, ctx->cur_func_id);
 		apush(ctx->calls, chosen->id);
 
 		// out/inout arguments use glslang's copy-in/copy-out protocol: a Function
 		// temp pointer is passed, then copied back into the argument lvalue.
 		typedef struct { uint32_t temp; int arg; } cspv_copy_out;
-		CK_DYNA cspv_copy_out* copy_outs = NULL;
+		cspv_copy_out* copy_outs = CSPV_SCRATCH(ctx, cspv_copy_out, argc);
+		int num_copy_outs = 0;
 
 		// 3 header words (type, result, callee) + up to 16 call arguments.
 		uint32_t w[3 + 16];
@@ -4807,7 +4856,7 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 				cspv_copy_out co;
 				co.temp = temp;
 				co.arg = i;
-				apush(copy_outs, co);
+				copy_outs[num_copy_outs++] = co;
 				w[n++] = temp;
 			} else {
 				cspv_value lv = vals[i];
@@ -4819,14 +4868,12 @@ static cspv_value cspv_gen_call(cspv_ctx* ctx, cspv_expr* e)
 		cspv_emit(&ctx->body, CSpvOpFunctionCall, w, n);
 
 		// Copy out/inout temps back into their argument lvalues.
-		for (int i = 0; i < (int)asize(copy_outs); i++) {
+		for (int i = 0; i < num_copy_outs; i++) {
 			int arg = copy_outs[i].arg;
 			uint32_t loaded = cspv_new_id(ctx);
 			cspv_emit3(&ctx->body, CSpvOpLoad, cspv_type_id(ctx, chosen->params[arg]), loaded, copy_outs[i].temp);
 			cspv_store(ctx, &vals[arg], loaded, e->line);
 		}
-		afree(copy_outs);
-		afree(vals);
 		return cspv_rvalue(chosen->type, result);
 	}
 
@@ -5308,11 +5355,11 @@ static void cspv_gen_stmt(cspv_ctx* ctx, cspv_stmt* s)
 
 		int num_groups = (int)asize(s->u.switch_s.groups);
 		uint32_t merge = cspv_new_id(ctx);
-		CK_DYNA uint32_t* group_labels = NULL;
+		uint32_t* group_labels = CSPV_SCRATCH(ctx, uint32_t, num_groups);
 		uint32_t default_label = merge;
 		for (int i = 0; i < num_groups; i++) {
 			uint32_t label = cspv_new_id(ctx);
-			apush(group_labels, label);
+			group_labels[i] = label;
 			if (s->u.switch_s.groups[i].is_default) default_label = label;
 		}
 
@@ -5349,7 +5396,6 @@ static void cspv_gen_stmt(cspv_ctx* ctx, cspv_stmt* s)
 		}
 
 		ctx->break_target = saved_break;
-		afree(group_labels);
 		cspv_begin_block(ctx, merge);
 		break;
 	}
@@ -5406,29 +5452,24 @@ static uint32_t cspv_fn_type_id(cspv_ctx* ctx, cspv_type* ret, CK_DYNA cspv_para
 	// OpTypeFunction must also be unique. Key on an FNV-1a hash of the type ids.
 	// out/inout parameters are Function-storage pointers.
 	uint32_t ret_tid = cspv_type_id(ctx, ret);
-	CK_DYNA uint32_t* param_tids = NULL;
-	for (int i = 0; i < (int)asize(params); i++) {
-		apush(param_tids, params[i].qual ? cspv_ptr_type_id(ctx, params[i].type, CSpvStorageFunction)
-		                                 : cspv_type_id(ctx, params[i].type));
+	int num_params = (int)asize(params);
+	uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 2 + num_params); // Result id, return type, parameter types.
+	uint32_t* param_tids = w + 2;
+	for (int i = 0; i < num_params; i++) {
+		param_tids[i] = params[i].qual ? cspv_ptr_type_id(ctx, params[i].type, CSpvStorageFunction)
+		                               : cspv_type_id(ctx, params[i].type);
 	}
 	uint64_t h = 14695981039346656037ull;
 	h = (h ^ ret_tid) * 1099511628211ull;
-	for (int i = 0; i < (int)asize(param_tids); i++) {
+	for (int i = 0; i < num_params; i++) {
 		h = (h ^ param_tids[i]) * 1099511628211ull;
 	}
 	uint32_t* found = map_get_ptr(ctx->fn_type_ids, h);
-	if (found) {
-		afree(param_tids);
-		return *found;
-	}
+	if (found) return *found;
 	uint32_t id = cspv_new_id(ctx);
-	CK_DYNA uint32_t* w = NULL;
-	apush(w, id);
-	apush(w, ret_tid);
-	for (int i = 0; i < (int)asize(param_tids); i++) apush(w, param_tids[i]);
-	cspv_emit(&ctx->globals, CSpvOpTypeFunction, w, (int)asize(w));
-	afree(w);
-	afree(param_tids);
+	w[0] = id;
+	w[1] = ret_tid;
+	cspv_emit(&ctx->globals, CSpvOpTypeFunction, w, 2 + num_params);
 	map_set(ctx->fn_type_ids, h, id);
 	return id;
 }
@@ -5566,8 +5607,8 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 	}
 
 	// Generate the body into fresh buffers.
-	CK_DYNA uint32_t* saved_body = ctx->body;
-	CK_DYNA uint32_t* saved_locals = ctx->local_vars;
+	ctx->outer_body = ctx->body;
+	ctx->outer_local_vars = ctx->local_vars;
 	ctx->body = NULL;
 	ctx->local_vars = NULL;
 	ctx->block_terminated = false;
@@ -5626,8 +5667,10 @@ static void cspv_gen_function(cspv_ctx* ctx, cspv_type* ret, const char* name, C
 
 	afree(ctx->body);
 	afree(ctx->local_vars);
-	ctx->body = saved_body;
-	ctx->local_vars = saved_locals;
+	ctx->body = ctx->outer_body;
+	ctx->local_vars = ctx->outer_local_vars;
+	ctx->outer_body = NULL;
+	ctx->outer_local_vars = NULL;
 	ctx->cur_func = saved_func;
 	ctx->cur_func_id = saved_func_id;
 	ctx->func_has_return = saved_has_return;
@@ -5753,18 +5796,18 @@ static uint32_t cspv_laid_struct_tid(cspv_ctx* ctx, cspv_type* t, int line)
 	uint32_t* found = map_get_ptr(ctx->laid_struct_tids, (uint64_t)(uintptr_t)t);
 	if (found) return *found;
 
-	CK_DYNA uint32_t* w = NULL;
+	uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 1 + asize(t->field_types));
+	int n = 0;
 	uint32_t id = cspv_new_id(ctx);
-	apush(w, id);
+	w[n++] = id;
 	for (int i = 0; i < (int)asize(t->field_types); i++) {
 		cspv_type* ft = t->field_types[i];
 		if (!cspv_is_scalar(ft) && !cspv_is_vector(ft)) {
 			cspv_errorf(ctx, line, "buffer-block struct fields must be scalars or vectors ('%s.%s')", t->name, t->field_names[i]);
 		}
-		apush(w, cspv_type_id(ctx, ft));
+		w[n++] = cspv_type_id(ctx, ft);
 	}
-	cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, (int)asize(w));
-	afree(w);
+	cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, n);
 
 	int offset = 0;
 	for (int i = 0; i < (int)asize(t->field_types); i++) {
@@ -5868,10 +5911,6 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 		cspv_errorf(ctx, line, "%s block '%s' requires layout(set = N, binding = M)", is_buffer ? "buffer" : "uniform", block_name);
 	}
 
-	CK_DYNA cspv_type** member_types = NULL;
-	CK_DYNA const char** member_names = NULL;
-	CK_DYNA int* member_lines = NULL;
-
 	cspv_expect_punct(ctx, '{');
 	while (!cspv_is_punct(ctx, '}')) {
 		int mline = ctx->tok.line;
@@ -5914,14 +5953,18 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 			cspv_errorf(ctx, mline, "struct members are only supported in buffer blocks");
 		}
 		cspv_expect_punct(ctx, ';');
-		if (asize(member_types) && alast(member_types)->kind == CSPV_T_ARRAY && alast(member_types)->cols == -1) {
+		if (asize(ctx->tmp_member_types) && alast(ctx->tmp_member_types)->kind == CSPV_T_ARRAY && alast(ctx->tmp_member_types)->cols == -1) {
 			cspv_errorf(ctx, mline, "a runtime array must be the last member of its block");
 		}
-		apush(member_types, mtype);
-		apush(member_names, mname);
-		apush(member_lines, mline);
+		apush(ctx->tmp_member_types, mtype);
+		apush(ctx->tmp_member_names, mname);
+		apush(ctx->tmp_member_lines, mline);
 	}
 	cspv_advance(ctx); // '}'
+	// The lists are complete, and stay the context's to free.
+	cspv_type** member_types = ctx->tmp_member_types;
+	const char** member_names = ctx->tmp_member_names;
+	int* member_lines = ctx->tmp_member_lines;
 	// Optional instance name: members are then accessed as `instance.member`
 	// instead of as bare names.
 	const char* instance_name = NULL;
@@ -5936,25 +5979,24 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 	// Struct type (aggregate types are not deduped; each block gets its own).
 	// Struct-typed members and runtime arrays of structs use laid-out (std430
 	// offset-decorated) interior types.
-	CK_DYNA uint32_t* member_tids = NULL;
-	for (int i = 0; i < (int)asize(member_types); i++) {
+	int num_members = (int)asize(member_types);
+	uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 1 + num_members); // Struct id, member types.
+	uint32_t* member_tids = w + 1;
+	for (int i = 0; i < num_members; i++) {
 		cspv_type* mt = member_types[i];
 		if (mt->kind == CSPV_T_STRUCT) {
-			apush(member_tids, cspv_laid_struct_tid(ctx, mt, member_lines[i]));
+			member_tids[i] = cspv_laid_struct_tid(ctx, mt, member_lines[i]);
 		} else if (mt->kind == CSPV_T_ARRAY && mt->cols == -1 && mt->elem->kind == CSPV_T_STRUCT) {
-			apush(member_tids, cspv_laid_runtime_array_tid(ctx, mt->elem, member_lines[i]));
+			member_tids[i] = cspv_laid_runtime_array_tid(ctx, mt->elem, member_lines[i]);
 		} else if (mt->kind == CSPV_T_ARRAY && mt->cols >= 0) {
-			apush(member_tids, cspv_laid_sized_array_tid(ctx, mt, member_lines[i]));
+			member_tids[i] = cspv_laid_sized_array_tid(ctx, mt, member_lines[i]);
 		} else {
-			apush(member_tids, cspv_type_id(ctx, mt));
+			member_tids[i] = cspv_type_id(ctx, mt);
 		}
 	}
 	uint32_t struct_id = cspv_new_id(ctx);
-	CK_DYNA uint32_t* w = NULL;
-	apush(w, struct_id);
-	for (int i = 0; i < (int)asize(member_tids); i++) apush(w, member_tids[i]);
-	cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, (int)asize(w));
-	afree(w);
+	w[0] = struct_id;
+	cspv_emit(&ctx->globals, CSpvOpTypeStruct, w, 1 + num_members);
 
 	// Offsets: std140 for uniform blocks, std430 for buffer blocks. For the types
 	// allowed here the only difference is that std430 does not round array/struct
@@ -6053,7 +6095,6 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 			sym->laid_tid = laid ? member_tids[i] : 0;
 		}
 	}
-	afree(member_tids);
 
 	if (is_buffer) {
 		CSPV_ReflectionResource res;
@@ -6089,9 +6130,9 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 		memcpy(d->member_names, member_names, sizeof(const char*) * n);
 	}
 
-	afree(member_types);
-	afree(member_names);
-	afree(member_lines);
+	afree(ctx->tmp_member_types);
+	afree(ctx->tmp_member_names);
+	afree(ctx->tmp_member_lines);
 }
 
 static void cspv_gen_uniform_opaque(cspv_ctx* ctx, cspv_layout* layout, cspv_type* type, const char* name, bool readonly, bool writeonly, int line)
@@ -6320,15 +6361,15 @@ static uint32_t cspv_const_expr(cspv_ctx* ctx, cspv_expr* e, cspv_type* want)
 		}
 		int argc = (int)asize(e->u.call.args);
 		if (argc != want->cols) cspv_errorf(ctx, e->line, "array constructor expects %d element(s), got %d", want->cols, argc);
-		CK_DYNA uint32_t* w = NULL;
+		uint32_t* w = CSPV_SCRATCH(ctx, uint32_t, 2 + argc);
+		int n = 0;
 		uint32_t id = cspv_new_id(ctx);
-		apush(w, cspv_type_id(ctx, want));
-		apush(w, id);
+		w[n++] = cspv_type_id(ctx, want);
+		w[n++] = id;
 		for (int i = 0; i < argc; i++) {
-			apush(w, cspv_const_expr(ctx, e->u.call.args[i], want->elem));
+			w[n++] = cspv_const_expr(ctx, e->u.call.args[i], want->elem);
 		}
-		cspv_emit(&ctx->globals, CSpvOpConstantComposite, w, (int)asize(w));
-		afree(w);
+		cspv_emit(&ctx->globals, CSpvOpConstantComposite, w, n);
 		return id;
 	}
 
@@ -14393,6 +14434,7 @@ static uint32_t* cspv_assemble(cspv_ctx* ctx, size_t* out_word_count)
 
 static void cspv_cleanup(cspv_ctx* ctx)
 {
+	cspv_pp_free(ctx->pp);
 	for (int i = 0; i < (int)asize(ctx->ast_exprs); i++) {
 		cspv_expr* e = ctx->ast_exprs[i];
 		if (e->kind == CSPV_E_CALL) afree(e->u.call.args);
@@ -14431,6 +14473,11 @@ static void cspv_cleanup(cspv_ctx* ctx)
 	afree(ctx->tmp_param_types);
 	afree(ctx->tmp_param_quals);
 	afree(ctx->tmp_param_ids);
+	afree(ctx->tmp_member_types);
+	afree(ctx->tmp_member_names);
+	afree(ctx->tmp_member_lines);
+	afree(ctx->outer_body);
+	afree(ctx->outer_local_vars);
 	map_free(ctx->type_ids);
 	map_free(ctx->ptr_type_ids);
 	map_free(ctx->sampler_image_tids);
