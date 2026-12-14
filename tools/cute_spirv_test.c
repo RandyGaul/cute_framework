@@ -12,6 +12,16 @@
 	otherwise (structural checks still run).
 */
 
+#include <stdlib.h>
+
+// Counts live ckit allocations, which are all cute_spirv makes, for the leak check every
+// compile in this file goes through.
+static int g_live_allocs;
+static void* counted_alloc(size_t size) { void* p = malloc(size); if (p) g_live_allocs++; return p; }
+static void counted_free(void* p) { if (p) g_live_allocs--; free(p); }
+#define CK_ALLOC(size) counted_alloc(size)
+#define CK_FREE(p) counted_free(p)
+
 #define CKIT_IMPLEMENTATION
 #include "cute/ckit.h"
 
@@ -204,10 +214,26 @@ static bool validate_wgsl(const char* wgsl)
 	return ok;
 }
 
+// A compile followed by cspv_free leaves no allocation behind, whether it succeeds or fails.
+// The first compile is a warm-up: it interns the strings that stay for the process.
+static void check_no_leak(const char* src, CSPV_Stage stage, const CSPV_Options* opts)
+{
+	CSPV_Result r = (cspv_compile_ex)(src, stage, opts);
+	cspv_free(&r);
+	int before = g_live_allocs;
+	r = (cspv_compile_ex)(src, stage, opts);
+	bool failed = !r.success;
+	cspv_free(&r);
+	int leaked = g_live_allocs - before;
+	if (leaked) printf("--- %d allocation(s) leaked by a %s compile (%s): ---\n%s\n", leaked, failed ? "failing" : "successful", g_current_test, src);
+	CHECK(leaked == 0);
+}
+
 // Every successful compile in this file also goes through the WGSL emitter and naga, so the
 // whole suite doubles as WGSL coverage. Compiles that already request WGSL check their own.
 static CSPV_Result wgsl_checked_compile(const char* src, CSPV_Stage stage, const CSPV_Options* opts)
 {
+	check_no_leak(src, stage, opts);
 	CSPV_Result r = (cspv_compile_ex)(src, stage, opts);
 	if (!r.success || !g_has_naga || (opts && (opts->emit_wgsl || opts->preprocess_only))) return r;
 	CSPV_Options o;
@@ -1325,6 +1351,34 @@ static void test_fuzz_smoke(void)
 
 //--------------------------------------------------------------------------------------------------
 // Error tests.
+
+// A compile that fails frees everything it allocated (issue #664). The check itself is
+// check_no_leak, which every compile in this file goes through; these are the errors that
+// strike while something is half built: a parameter list, a macro's arguments, the operands
+// of a constructor or call, a block's members.
+static void test_errors_free_memory(void)
+{
+	expect_err(CSPV_STAGE_FRAGMENT, "float helper(float a, float b) { return a + unknown_var; }\nvoid main() { }\n", "undeclared identifier 'unknown_var'");
+	expect_err(CSPV_STAGE_FRAGMENT, "float f(float a);\nfloat f(float a) { return nope; }\nvoid main() { }\n", "undeclared identifier 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT, "float g(float x) { return x; }\nvoid main() { float a = g(g(nope)); }\n", "undeclared identifier 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT, "void f(out float x) { x = 1.0; }\nvoid main() { float a; f(a); f(2.0); }\n", "must be assignable");
+	expect_err(CSPV_STAGE_FRAGMENT, "struct S { float a; float b; };\nvoid main() { S s = S(1.0, nope); }\n", "undeclared identifier 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("float a[2] = float[](1.0, nope);"), "undeclared identifier 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("switch (1) { case 0: nope; break; }"), "undeclared identifier 'nope'");
+	// Inside the dry run that types a ternary's arms.
+	expect_err(CSPV_STAGE_FRAGMENT, FS_MAIN("float x = true ? 1.0 : (1 + vec2(nope));"), "undeclared identifier 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT, "layout(set = 0, binding = 0) uniform u { vec4 a; nope b; };\nvoid main() { }\n", "unknown type 'nope'");
+	expect_err(CSPV_STAGE_FRAGMENT,
+		"struct S { mat4 m; };\nlayout(std430, set = 0, binding = 0) readonly buffer b { vec4 a; S s[]; };\nvoid main() { }\n",
+		"buffer-block struct fields must be scalars or vectors");
+
+	// The preprocessor: mid-definition, mid-expansion (nested), and inside an #if.
+	expect_err(CSPV_STAGE_FRAGMENT, "#define M(a, 1) a\nvoid main() { }\n", "bad parameter list for macro 'M'");
+	expect_err(CSPV_STAGE_FRAGMENT, "#define ADD(a, b) a + b\n#define ID(a) a\nvoid main() { float x = ID(ADD(1.0)); }\n", "macro 'ADD' expects 2 argument(s), got 1");
+	expect_err(CSPV_STAGE_FRAGMENT, "#define ONE(a) a\n#if ONE(1) +\n#endif\nvoid main() { }\n", "bad #if expression");
+	// A function-like macro that is redefined or undefined gives its parameter list back too.
+	expect_ok(CSPV_STAGE_FRAGMENT, "#define M(a, b) a\n#define M(a) a\n#undef M\nvoid main() { }\n");
+}
 
 static void test_errors_syntax(void)
 {
@@ -4129,6 +4183,7 @@ int main(void)
 	TEST(test_fuzz_smoke);
 	TEST(test_functions);
 	TEST(test_io_and_uniforms);
+	TEST(test_errors_free_memory);
 	TEST(test_errors_syntax);
 	TEST(test_errors_semantic);
 	TEST(test_sampler_dims);
