@@ -1174,11 +1174,17 @@ void cs_set_global_pause(bool true_for_paused)
 	s_ctx->global_pause = true_for_paused;
 }
 
+// Panning only lowers the other speaker
+static float cs_global_pan_gain(float channel_pan)
+{
+	return channel_pan < 0.5f ? channel_pan * 2.0f : 1.0f;
+}
+
 // Calculate volume for left/right channels with panning and global settings.
 static void cs_calc_volume(cs_sound_inst_t* playing, float* out_vA, float* out_vB)
 {
-	float gpan0 = 1.0f - s_ctx->global_pan;
-	float gpan1 = s_ctx->global_pan;
+	float gpan0 = cs_global_pan_gain(1.0f - s_ctx->global_pan);
+	float gpan1 = cs_global_pan_gain(s_ctx->global_pan);
 	float vA = playing->volume * playing->pan0 * gpan0 * s_ctx->global_volume;
 	float vB = playing->volume * playing->pan1 * gpan1 * s_ctx->global_volume;
 	float type_vol = playing->is_music ? s_ctx->music_volume : s_ctx->sound_volume;
@@ -2013,8 +2019,9 @@ static cs_sound_inst_t* s_inst_music(cs_audio_source_t* src, float volume)
 	inst->looped = s_ctx->music_looped;
 	if (!s_ctx->music_paused) inst->paused = false;
 	inst->volume = volume;
-	inst->pan0 = 0.5f;
-	inst->pan1 = 0.5f;
+	// Music has no pan of its own
+	inst->pan0 = 1.0f;
+	inst->pan1 = 1.0f;
 	inst->pitch = 1.0f;
 	inst->audio = src;
 	inst->sample_index = 0;
