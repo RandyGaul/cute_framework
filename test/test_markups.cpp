@@ -198,6 +198,84 @@ TEST_CASE(test_markups_destroy_borrowed_fonts)
 	return true;
 }
 
+static char s_wrap_glyphs[64];
+static float s_wrap_glyph_y[64];
+static int s_wrap_glyph_count;
+
+static bool s_wrap_record(CF_TextEffect* fx)
+{
+	if (!fx->on_end && s_wrap_glyph_count < 63) {
+		s_wrap_glyph_y[s_wrap_glyph_count] = fx->center.y;
+		s_wrap_glyphs[s_wrap_glyph_count++] = (char)fx->character;
+		s_wrap_glyphs[s_wrap_glyph_count] = 0;
+	}
+	return true;
+}
+
+static void s_wrap_markup_fn(const char* text, CF_MarkupInfo info, const CF_TextEffect* fx)
+{
+	CF_UNUSED(text);
+	CF_UNUSED(info);
+	CF_UNUSED(fx);
+}
+
+static void s_wrap_collect(const char* text)
+{
+	s_wrap_glyph_count = 0;
+	s_wrap_glyphs[0] = 0;
+	cf_text_get_markup_info(s_wrap_markup_fn, text, V2(0,0), -1);
+}
+
+TEST_CASE(test_markups_wrap_cut_keeps_glyphs)
+{
+	// A word wider than the wrap width is cut mid-word. Every glyph must still be drawn: the
+	// glyph that overflows starts the next line instead of being swallowed by the break.
+	REQUIRE(!is_error(make_app(NULL, 0, 0, 0, 0, CF_APP_OPTIONS_HIDDEN_BIT | CF_APP_OPTIONS_NO_AUDIO_BIT, NULL)));
+
+	cf_text_effect_register("wrap_record", s_wrap_record);
+	push_font("Calibri");
+	push_font_size(24);
+
+	float two_lines_h = text_height("a\nb", -1);
+
+	// 'n' overflows, so the cut lands between 'm' and 'n'.
+	float wrap = text_width("abcdefghijklmn", -1) - 1.0f;
+	push_text_wrap_width(wrap);
+	REQUIRE(text_width("abcdefghijklmn", -1) == text_width("abcdefghijklm", -1));
+	REQUIRE(text_height("abcdefghijklmn", -1) == two_lines_h);
+	s_wrap_collect("<wrap_record>abcdefghijklmn</wrap_record>");
+	REQUIRE(!CF_STRCMP(s_wrap_glyphs, "abcdefghijklmn"));
+	REQUIRE(s_wrap_glyph_y[12] == s_wrap_glyph_y[0]);
+	REQUIRE(s_wrap_glyph_y[13] < s_wrap_glyph_y[12]);
+	pop_text_wrap_width();
+
+	// A cut inside a markup span keeps every glyph of the span.
+	push_text_wrap_width(text_width("xx abcdefghijklmn", -1) * 0.5f);
+	s_wrap_collect("<wrap_record>xx <color=#ff0000>abcdefghijklmnopqrstuvwxyz</color> yy</wrap_record>");
+	REQUIRE(!CF_STRCMP(s_wrap_glyphs, "xxabcdefghijklmnopqrstuvwxyz yy"));
+	pop_text_wrap_width();
+
+	// A single glyph wider than the wrap width still gets a line of its own.
+	push_text_wrap_width(text_width("W", -1) * 0.5f);
+	REQUIRE(text_width("WW", -1) == text_width("W", -1));
+	REQUIRE(text_height("WW", -1) == two_lines_h);
+	s_wrap_collect("<wrap_record>WW</wrap_record>");
+	REQUIRE(!CF_STRCMP(s_wrap_glyphs, "WW"));
+	pop_text_wrap_width();
+
+	// A word that fits moves whole to the next line, and the space it breaks at is skipped.
+	push_text_wrap_width(text_width("hello world", -1) - 1.0f);
+	REQUIRE(text_width("hello world", -1) == cf_max(text_width("hello", -1), text_width("world", -1)));
+	s_wrap_collect("<wrap_record>hello world</wrap_record>");
+	REQUIRE(!CF_STRCMP(s_wrap_glyphs, "helloworld"));
+	pop_text_wrap_width();
+
+	pop_font_size();
+	pop_font();
+	destroy_app();
+	return true;
+}
+
 TEST_SUITE(test_markups)
 {
 	RUN_TEST_CASE(test_markups_basic);
@@ -206,4 +284,5 @@ TEST_SUITE(test_markups)
 	RUN_TEST_CASE(test_markups_font_size_vertical_metrics);
 	RUN_TEST_CASE(test_markups_empty_tag_no_crash);
 	RUN_TEST_CASE(test_markups_destroy_borrowed_fonts);
+	RUN_TEST_CASE(test_markups_wrap_cut_keeps_glyphs);
 }
