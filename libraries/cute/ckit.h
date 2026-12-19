@@ -748,6 +748,7 @@ void* ck_agrow(const void* a, int new_size, size_t element_size)
 
 void* ck_astatic(const void* a, int buffer_size, size_t element_size)
 {
+	if (!a || element_size == 0 || buffer_size < (int)sizeof(CK_ArrayHeader)) return NULL;
 	CK_ArrayHeader* hdr = (CK_ArrayHeader*)a;
 	hdr->size = 0;
 	hdr->cookie.val = CK_ACOOKIE;
@@ -757,6 +758,7 @@ void* ck_astatic(const void* a, int buffer_size, size_t element_size)
 		int elements_taken = (int)sizeof(CK_ArrayHeader) / (int)element_size + ((int)sizeof(CK_ArrayHeader) % (int)element_size > 0);
 		hdr->capacity = buffer_size / (int)element_size - elements_taken;
 	}
+	if (hdr->capacity < 0) hdr->capacity = 0;
 	hdr->data = (char*)(hdr + 1);
 	hdr->is_static = 1;
 	return (void*)(hdr + 1);
