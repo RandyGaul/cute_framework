@@ -4042,8 +4042,11 @@ static const char* s_find_end_of_line(CF_ParsedTextState* text_state, bool do_ef
 						// Put entire word on the next line.
 						return start_of_word;
 					} else {
-						// Word itself does not fit on one line, so just cut it here.
-						return text;
+						// Word itself does not fit on one line, so just cut it
+						// before this glyph, which starts the next line.
+						// A glyph that starts its line has nothing before it,
+						// so it stays on the line alone.
+						return x + word_w > 0 ? text_prev : text;
 					}
 				}
 			}
@@ -4894,6 +4897,13 @@ static v2 s_draw_text(const char* text, CF_V2 position, int text_length, bool re
 
 		// Word wrapping logic. Uses the same per-glyph font/size resolution as drawing
 		// so bold/italic (or any font override) wraps at the correct visual width.
+		// A glyph other than a space that starts at or past the end of the line is the first
+		// glyph of the next line.
+		if (end_of_line && prev_text >= end_of_line && !s_is_space(cp)) {
+			end_of_line = NULL;
+			apply_newline();
+		}
+
 		if (!end_of_line) {
 			end_of_line = s_find_end_of_line(text_state, do_effects, prev_text, index - 1, wrap_w);
 
@@ -4910,7 +4920,8 @@ static v2 s_draw_text(const char* text, CF_V2 position, int text_length, bool re
 			}
 		}
 
-		int finished_rendering_line = !(text < end_of_line);
+		// A space that reaches the end of the line is skipped, any other glyph is drawn on the line.
+		int finished_rendering_line = !(text < end_of_line) && s_is_space(cp);
 		if (finished_rendering_line) {
 			end_of_line = NULL;
 			apply_newline();
