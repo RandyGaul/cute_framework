@@ -3066,8 +3066,11 @@ static void s_render(CF_Font* font, CF_Glyph* glyph, float font_size, int blur)
 	int h = y1 - y0 + pad*2;
 	glyph->w = w;
 	glyph->h = h;
-	glyph->q0 = V2((float)x0, -(float)(y0 + h)) / pixel_scale; // Swapped y. Logical units.
-	glyph->q1 = V2((float)(x0 + w), -(float)y0) / pixel_scale; // Swapped y. Logical units.
+	// The bitmap holds the ink at offset (pad, pad), so the quad is the ink box grown by pad on
+	// every side. This keeps the ink consistent with the font.
+	glyph->q0 = V2((float)(x0 - pad), -(float)(y1 + pad)) / pixel_scale; // Swapped y. Logical units.
+	glyph->q1 = V2((float)(x1 + pad), -(float)(y0 - pad)) / pixel_scale; // Swapped y. Logical units.
+	glyph->ink_max_x = (float)x1 / pixel_scale;
 	glyph->xadvance = xadvance * scale / pixel_scale;
 	glyph->rendered = true;
 
@@ -4833,12 +4836,10 @@ static v2 s_draw_text(const char* text, CF_V2 position, int text_length, bool re
 	bool vertical = s_draw->vertical.last();
 
 	auto advance_to_next_glyph = [&](CF_Glyph* last_glyph, float advance) {
-		// Max bound covers the entire glyph without kerning so we use the glyph's
-		// logical ink width (q1.x - q0.x) instead of xadvance. Note glyph->w is the
-		// *physical* rasterized bitmap width (scaled by pixel_scale, used for the
-		// sprite's source-texture size) -- not the same unit as the logical `x`
-		// cursor here, so it can't be used directly for this bound.
-		max_x = max(max_x, x + (last_glyph->q1.x - last_glyph->q0.x));
+		// The measured width reaches the pen after each glyph's advance, or
+		// the glyph's ink when it overhangs the advance (e.g: italics, some 'f's),
+		// whichever is larger.
+		max_x = max(max_x, x + max(advance, last_glyph->ink_max_x));
 		if (vertical) {
 			min_y = min(min_y, y + base_font->descent * scale);
 

@@ -21,7 +21,8 @@ struct CF_Glyph
 {
 	int index;
 	uint64_t image_id;
-	CF_V2 q0, q1;
+	CF_V2 q0, q1;      // Bitmap quad: the ink grown by the rasterizer's pad on all four sides. Logical units, pen-relative.
+	float ink_max_x;   // Right edge of the ink (no pad) from the pen position, in logical units. Used for measurement.
 	int w, h;
 	float xadvance;
 	bool visible;
