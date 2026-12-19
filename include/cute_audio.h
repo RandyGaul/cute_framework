@@ -120,7 +120,8 @@ CF_API int CF_CALL cf_audio_channel_count(CF_Audio audio);
  * @category audio
  * @brief    Sets the global stereo pan for all audio.
  * @param    pan          0.5f means perfect balance for left/right speakers. 0.0f means only left speaker, 1.0f means only right speaker.
- * @remarks  This multiplies against each sound's own pan. Prefer `cf_sound_set_pan` to move individual sounds in the stereo field.
+ * @remarks  This is a balance control: at 0.5f both speakers play at full volume, and panning to one side only lowers
+ *           the other speaker.
  * @related  cf_audio_set_pan cf_audio_set_global_volume cf_audio_set_sound_volume cf_audio_set_pause cf_sound_set_pan cf_sound_get_pan
  */
 CF_API void CF_CALL cf_audio_set_pan(float pan);
