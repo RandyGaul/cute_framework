@@ -1161,14 +1161,14 @@ char* ck_sdedup(char* s, int ch)
 char* ck_serase(char* s, int index, int count)
 {
 	CK_ACANARY(s);
-	if (!s) return NULL;
+	if (!s || count <= 0) return s;
 	if (index < 0) {
 		count += index;
 		index = 0;
 		if (count <= 0) return s;
 	}
 	if (index >= slen(s)) return s;
-	if (index + count >= slen(s)) {
+	if (count >= slen(s) - index) {
 		asetlen(s, index + 1);
 		s[index] = 0;
 		return s;
