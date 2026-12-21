@@ -1218,8 +1218,9 @@ const char* ck_decode_UTF8(const char* s, int* codepoint)
 	else if (c >= 0x80) { *codepoint = 0xFFFD; }
 	else *codepoint = c;
 	while (extra--) {
-		c = (unsigned char)*s++;
-		if ((c & 0xC0) != 0x80) { *codepoint = 0xFFFD; }
+		c = (unsigned char)*s;
+		if ((c & 0xC0) != 0x80) { *codepoint = 0xFFFD; break; }
+		s++;
 		if (*codepoint != 0xFFFD) { *codepoint = ((*codepoint) << 6) | (c & 0x3F); }
 	}
 	if (*codepoint < min) *codepoint = 0xFFFD;
