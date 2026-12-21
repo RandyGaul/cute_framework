@@ -18,6 +18,7 @@
 
 #include <pico/pico_unit.h>
 #include <stdio.h>
+#include <limits.h>
 
 //--------------------------------------------------------------------------------------------------
 // Arrays.
@@ -1251,6 +1252,20 @@ TEST_CASE(test_ckit_string_utf8_truncated)
 	decode_UTF8(truncated4, &cp);
 	REQUIRE(cp == 0xFFFD);
 
+	// The decoder must stop on the terminator, never step over it.
+	REQUIRE(decode_UTF8(truncated2, &cp) == truncated2 + 1);
+	REQUIRE(decode_UTF8(truncated3, &cp) == truncated3 + 2);
+	REQUIRE(decode_UTF8(truncated4, &cp) == truncated4 + 3);
+
+	// A lead byte followed by a non-continuation byte must not swallow that byte.
+	char interrupted[] = { (char)0xE2, 'A', '\0' };
+	const char* p = decode_UTF8(interrupted, &cp);
+	REQUIRE(cp == 0xFFFD);
+	REQUIRE(p == interrupted + 1);
+	p = decode_UTF8(p, &cp);
+	REQUIRE(cp == 'A');
+	REQUIRE(*p == 0);
+
 	return true;
 }
 
@@ -1310,6 +1325,50 @@ TEST_CASE(test_ckit_string_erase_edge_cases)
 	serase(s, -10, 5);
 	REQUIRE(sequ(s, "hello"));
 	sfree(s);
+
+	// Negative count erases nothing.
+	s = smake("abcdef");
+	serase(s, 2, -1);
+	REQUIRE(sequ(s, "abcdef"));
+	REQUIRE(slen(s) == 6);
+	sfree(s);
+
+	// A count that would overflow index + count erases to the end.
+	s = smake("abcdef");
+	serase(s, 2, INT_MAX);
+	REQUIRE(sequ(s, "ab"));
+	REQUIRE(slen(s) == 2);
+	sfree(s);
+
+	return true;
+}
+
+TEST_CASE(test_ckit_array_static_undersized)
+{
+	// A buffer too small for the header yields an empty array that spills to the heap.
+	char tiny[4];
+	int* a = NULL;
+	astatic(a, tiny, (int)sizeof(tiny));
+	REQUIRE(a == NULL);
+	REQUIRE(asize(a) == 0);
+	apush(a, 7);
+	REQUIRE(asize(a) == 1);
+	REQUIRE(a[0] == 7);
+	afree(a);
+
+	// A buffer that fits the header but not one element has zero capacity, not negative.
+	typedef struct { char bytes[sizeof(CK_ArrayHeader) * 2]; } Big;
+	struct { CK_ArrayHeader hdr; char pad[8]; } storage;
+	Big* b = NULL;
+	astatic(b, &storage, (int)sizeof(storage));
+	REQUIRE(b != NULL);
+	REQUIRE(acap(b) == 0);
+	REQUIRE(asize(b) == 0);
+	Big big = { { 42 } };
+	apush(b, big);
+	REQUIRE(asize(b) == 1);
+	REQUIRE(b[0].bytes[0] == 42);
+	afree(b);
 
 	return true;
 }
@@ -1636,6 +1695,7 @@ TEST_SUITE(test_ckit)
 	RUN_TEST_CASE(test_ckit_string_stouint_large);
 	RUN_TEST_CASE(test_ckit_string_trim_all_whitespace);
 	RUN_TEST_CASE(test_ckit_string_erase_edge_cases);
+	RUN_TEST_CASE(test_ckit_array_static_undersized);
 	RUN_TEST_CASE(test_ckit_string_replace_edge_cases);
 	RUN_TEST_CASE(test_ckit_string_spush_spop_sequence);
 	RUN_TEST_CASE(test_ckit_string_prefix_suffix_edge_cases);
