@@ -978,9 +978,18 @@ static void cs_mix(int bytes_to_write);
 
 static void cs_sdl_audio_callback(void* udata, SDL_AudioStream* stream, int additional_amount, int total_amount)
 {
-	if (additional_amount > 0) {
-		cs_mix(additional_amount);
-		SDL_PutAudioStreamData(stream, s_ctx->samples, additional_amount);
+	// The mixer works in groups of 4 sample frames: an unpitched voice reads its source from a
+	// multiple of 4, so a request of any other size would replay or skip up to 3 frames at each
+	// callback. WASAPI asks for its 10 ms period, 441 frames at 44100 Hz. Mix whole groups; the
+	// stream keeps the surplus and asks for that much less the next time.
+	int group_bytes = CUTE_SOUND_BYTES_PER_SAMPLE_FRAME * 4;
+	int capacity = s_ctx->wide_count * group_bytes;
+	int remaining = (int)CUTE_SOUND_ALIGN(additional_amount, group_bytes);
+	while (remaining > 0) {
+		int bytes_to_mix = remaining < capacity ? remaining : capacity;
+		cs_mix(bytes_to_mix);
+		SDL_PutAudioStreamData(stream, s_ctx->samples, bytes_to_mix);
+		remaining -= bytes_to_mix;
 	}
 }
 
