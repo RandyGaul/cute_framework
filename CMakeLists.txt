@@ -532,7 +532,7 @@ if(LINUX)
 
 	FetchContent_Declare(
 		s2n
-		URL https://github.com/aws/s2n-tls/archive/refs/tags/v1.6.3.zip
+		URL https://github.com/aws/s2n-tls/archive/refs/tags/v1.7.17.zip
 		DOWNLOAD_EXTRACT_TIMESTAMP ON
 		UPDATE_DISCONNECTED TRUE
 		EXCLUDE_FROM_ALL
